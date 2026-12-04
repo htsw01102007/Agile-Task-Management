@@ -39,14 +39,11 @@ def get_project_and_membership(
     return project, member
 
 
-def require_project_roles(
-    *allowed_roles: str, allow_read_only_when_inactive: bool = False
-):
+def require_project_roles(*allowed_roles: str, allow_read_only_when_inactive: bool = False):
     """
     Dependency factory to check if the current user has one of the allowed roles
     in the specified project, and validates if project is active.
     """
-
     def dependency(
         data: tuple[Project, ProjectMember] = Depends(get_project_and_membership),
     ) -> tuple[Project, ProjectMember]:
@@ -59,10 +56,7 @@ def require_project_roles(
             )
 
         # If project is completed or archived, modifications are blocked unless specifically allowed
-        if not allow_read_only_when_inactive and project.status in [
-            "completed",
-            "archived",
-        ]:
+        if not allow_read_only_when_inactive and project.status in ["completed", "archived"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Dự án đang ở trạng thái '{project.status}' (chỉ đọc), không thể thực hiện thao tác này",
@@ -74,7 +68,6 @@ def require_project_roles(
 
 
 # ===== TASK PERMISSIONS =====
-
 
 def get_task_and_membership(
     project_id: int,
@@ -88,11 +81,7 @@ def get_task_and_membership(
 
     task = (
         db.query(Task)
-        .filter(
-            Task.id == task_id,
-            Task.project_id == project_id,
-            Task.is_deleted.is_(False),
-        )
+        .filter(Task.id == task_id, Task.project_id == project_id, Task.is_deleted.is_(False))
         .first()
     )
     if not task:
@@ -120,7 +109,11 @@ def get_task_with_write_check(
         )
 
     # Check project status
-    project = db.query(Project).filter(Project.id == project_id).first()
+    project = (
+        db.query(Project)
+        .filter(Project.id == project_id)
+        .first()
+    )
     if project.status in ["completed", "archived"]:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -171,11 +164,15 @@ def get_task_for_restore(
             detail="Chỉ Owner hoặc Manager mới có quyền khôi phục công việc đã xoá",
         )
 
+    if project.status in ["completed", "archived"]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Dự án đang ở trạng thái '{project.status}' (chỉ đọc), không thể thực hiện thao tác này",
+        )
+
     task = (
         db.query(Task)
-        .filter(
-            Task.id == task_id, Task.project_id == project_id, Task.is_deleted.is_(True)
-        )
+        .filter(Task.id == task_id, Task.project_id == project_id, Task.is_deleted.is_(True))
         .first()
     )
     if not task:
@@ -204,12 +201,10 @@ def validate_assignees_not_viewers(
     # Get project members who are not viewers
     valid_members = (
         db.query(ProjectMember.user_id)
-        .join(User, User.id == ProjectMember.user_id)
         .filter(
             ProjectMember.project_id == project_id,
             ProjectMember.user_id.in_(assignee_ids),
             ProjectMember.role != "viewer",
-            User.is_active.is_(True),
         )
         .all()
     )

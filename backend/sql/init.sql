@@ -8,11 +8,12 @@ CREATE TABLE users (
     id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     email           VARCHAR(255) NOT NULL,
     username        VARCHAR(50)  NOT NULL,
-    password_hash   VARCHAR(255) NOT NULL,
+    password_hash   VARCHAR(255) NULL,
     full_name       VARCHAR(150) NOT NULL,
     avatar_url      VARCHAR(500) NULL,
     system_role     ENUM('admin', 'user') NOT NULL DEFAULT 'user',
     is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    token_version   INT NOT NULL DEFAULT 0,
     last_login_at   DATETIME NULL,
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -60,7 +61,12 @@ CREATE TABLE project_invitations (
     expires_at      DATETIME NOT NULL,
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     responded_at    DATETIME NULL,
+    -- Chỉ có giá trị khi status = 'pending' -> UNIQUE (project_id, pending_email) chặn 2 lời mời pending trùng ở tầng DB
+    pending_email   VARCHAR(255) GENERATED ALWAYS AS (
+                        CASE WHEN status = 'pending' THEN LOWER(invitee_email) ELSE NULL END
+                    ) VIRTUAL,
     CONSTRAINT uq_invitations_token UNIQUE (token),
+    CONSTRAINT uq_invitations_pending UNIQUE (project_id, pending_email),
     CONSTRAINT fk_inv_project FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE,
     CONSTRAINT fk_inv_inviter FOREIGN KEY (inviter_id) REFERENCES users (id) ON DELETE SET NULL,
     CONSTRAINT fk_inv_invitee FOREIGN KEY (invitee_id) REFERENCES users (id) ON DELETE SET NULL,
@@ -93,6 +99,7 @@ CREATE TABLE tasks (
     due_date        DATETIME NULL,
     completed_at    DATETIME NULL,
     created_by      BIGINT UNSIGNED NULL,
+    is_deleted      BOOLEAN NOT NULL DEFAULT FALSE,
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     deleted_at      DATETIME NULL,
@@ -103,6 +110,7 @@ CREATE TABLE tasks (
     INDEX idx_tasks_list_position (list_id, position),
     INDEX idx_tasks_project_due (project_id, due_date),
     INDEX idx_tasks_project_priority (project_id, priority),
+    INDEX ix_tasks_is_deleted (is_deleted),
     INDEX idx_tasks_deleted (deleted_at),
     FULLTEXT INDEX ftx_tasks_title_desc (title, description)
 ) ENGINE=InnoDB;
@@ -174,14 +182,13 @@ CREATE TABLE task_labels (
 ) ENGINE=InnoDB;
 
 CREATE TABLE checklist_items (
-    id                BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    task_id           BIGINT UNSIGNED NOT NULL,
-    content           VARCHAR(500) NOT NULL,
-    is_done           BOOLEAN NOT NULL DEFAULT FALSE,
-    position          INT UNSIGNED NOT NULL DEFAULT 0,
-    completed_at      DATETIME NULL,
-    created_at        DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at        DATETIME NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, -- Thêm dòng này vào
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    task_id         BIGINT UNSIGNED NOT NULL,
+    content         VARCHAR(500) NOT NULL,
+    is_done         BOOLEAN NOT NULL DEFAULT FALSE,
+    position        INT UNSIGNED NOT NULL DEFAULT 0,
+    completed_at    DATETIME NULL,
+    created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_ci_task FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
     INDEX idx_ci_task_position (task_id, position)
 ) ENGINE=InnoDB;
@@ -208,11 +215,8 @@ CREATE TABLE notifications (
     actor_id        BIGINT UNSIGNED NULL,
     project_id      BIGINT UNSIGNED NULL,
     task_id         BIGINT UNSIGNED NULL,
-    type            ENUM('task_created', 'task_assigned', 'task_updated', 'task_moved', 'task_completed', 'task_deleted', 'task_overdue', 'task_due_soon', 'comment_added', 'comment_updated', 'comment_deleted', 'invitation_sent', 'invitation_accepted', 'invitation_declined', 'member_added', 'member_removed', 'member_role_changed', 'project_updated', 'deadline_reminder', 'mentioned', 'project_invited', 'member_joined') NOT NULL,
-    title           VARCHAR(255) NOT NULL DEFAULT '',
-    message         TEXT NULL,
-    entity_type     VARCHAR(50) NULL,
-    entity_id       BIGINT NULL,
+    type            ENUM('task_assigned', 'task_due_soon', 'task_overdue', 'comment_added', 'mentioned', 'project_invited', 'member_joined', 'task_completed') NOT NULL,
+    message         VARCHAR(500) NOT NULL,
     is_read         BOOLEAN NOT NULL DEFAULT FALSE,
     read_at         DATETIME NULL,
     created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -220,11 +224,7 @@ CREATE TABLE notifications (
     CONSTRAINT fk_notif_actor FOREIGN KEY (actor_id) REFERENCES users (id) ON DELETE SET NULL,
     CONSTRAINT fk_notif_project FOREIGN KEY (project_id) REFERENCES projects (id) ON DELETE CASCADE,
     CONSTRAINT fk_notif_task FOREIGN KEY (task_id) REFERENCES tasks (id) ON DELETE CASCADE,
-    INDEX idx_notifications_user_read_created (user_id, is_read, created_at),
-    INDEX idx_notifications_type (type),
-    INDEX idx_notifications_entity_id (entity_id),
-    INDEX idx_notifications_project_id (project_id),
-    INDEX idx_notifications_is_read (is_read)
+    INDEX idx_notif_user_read (user_id, is_read, created_at)
 ) ENGINE=InnoDB;
 
 CREATE TABLE password_reset_tokens (
@@ -237,6 +237,15 @@ CREATE TABLE password_reset_tokens (
     CONSTRAINT uq_prt_token UNIQUE (token_hash),
     CONSTRAINT fk_prt_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
     INDEX idx_prt_user (user_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS revoked_tokens (
+    id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    jti             VARCHAR(64) NOT NULL,
+    expires_at      DATETIME NOT NULL,
+    revoked_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_revoked_tokens_jti UNIQUE (jti),
+    INDEX idx_revoked_tokens_jti (jti)
 ) ENGINE=InnoDB;
 
 INSERT INTO users (id, email, username, password_hash, full_name, avatar_url, system_role, is_active, last_login_at, created_at) VALUES
@@ -409,8 +418,6 @@ INSERT INTO notifications (id, user_id, actor_id, project_id, task_id, type, mes
 (10, 4, 3,    2, NULL, 'project_invited', 'Phạm Thị Lan đã mời bạn tham gia dự án «Ứng dụng Di động Quản lý Chi tiêu».',        TRUE,  '2026-10-03 15:00:00', '2026-10-03 14:30:00'),
 (11, 2, 5,    1, NULL, 'member_joined',   'Vũ Phương Thảo đã tham gia dự án «Xây dựng Website Thương mại điện tử».',            TRUE,  '2026-09-02 10:00:00', '2026-09-02 09:30:00'),
 (12, 2, 5,    3, 21,   'task_completed',  'Vũ Phương Thảo đã hoàn thành công việc «Tổng kết báo cáo chiến dịch».',              TRUE,  '2026-09-29 16:00:00', '2026-09-29 15:00:00');
-
-UPDATE notifications SET title = LEFT(message, 255) WHERE title = '';
  
 INSERT INTO activity_logs (id, project_id, task_id, user_id, entity_type, entity_id, action, old_value, new_value, created_at) VALUES
 (1,  1, NULL, 2, 'project',    1,  'created',          NULL,                                  '{"name": "Xây dựng Website Thương mại điện tử"}',                  '2026-09-01 08:00:00'),

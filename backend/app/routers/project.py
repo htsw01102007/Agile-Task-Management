@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status, Query
-from sqlalchemy.orm import Session, selectinload
-from sqlalchemy.sql import func, case
+from sqlalchemy.orm import Session
+from sqlalchemy.sql import func
 from typing import List, Optional
 from datetime import datetime, timezone
 
@@ -15,13 +15,58 @@ from app.models.list import ListModel
 from app.models.task import Task, TaskAssignee
 from app.crud.project import create_project_with_owner, query_active_projects
 from app.schemas.project import (
-    ProjectCreate, ProjectUpdate, ProjectResponse, ProjectDetailResponse,
-    ProjectBoardResponse, BoardTaskResponse, DashboardSummaryResponse,
+    ProjectCreate,
+    ProjectUpdate,
+    ProjectResponse,
+    ProjectDetailResponse,
+    ProjectDashboardSummaryResponse,
+    ProjectBoardResponse,
 )
-from app.schemas.task import TaskAssigneeResponse
 from app.schemas.list import ListResponse, ListCreate, ListUpdate, ListReorder
+from app.routers.task import _build_task_detail_response
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
+
+
+def _build_project_detail(db: Session, project: Project, user_role: str) -> ProjectDetailResponse:
+    response = ProjectDetailResponse.model_validate(project)
+    response.member_count = db.query(ProjectMember).filter(ProjectMember.project_id == project.id).count()
+    response.my_role = user_role
+    response.user_role = user_role
+
+    active_tasks_query = db.query(Task).filter(Task.project_id == project.id, Task.is_deleted.is_(False))
+    task_count = active_tasks_query.count()
+    done_list_ids = [
+        r[0]
+        for r in db.query(ListModel.id)
+        .filter(ListModel.project_id == project.id, ListModel.is_done_column.is_(True))
+        .all()
+    ]
+    now_utc = datetime.now(timezone.utc)
+    if done_list_ids:
+        completed_task_count = active_tasks_query.filter(
+            (Task.completed_at.isnot(None)) | (Task.list_id.in_(done_list_ids))
+        ).count()
+        overdue_task_count = active_tasks_query.filter(
+            Task.due_date.isnot(None),
+            Task.due_date < now_utc,
+            Task.completed_at.is_(None),
+            ~Task.list_id.in_(done_list_ids),
+        ).count()
+    else:
+        completed_task_count = active_tasks_query.filter(Task.completed_at.isnot(None)).count()
+        overdue_task_count = active_tasks_query.filter(
+            Task.due_date.isnot(None),
+            Task.due_date < now_utc,
+            Task.completed_at.is_(None),
+        ).count()
+    completion_rate = round((completed_task_count / task_count) * 100, 2) if task_count > 0 else 0.0
+
+    response.task_count = task_count
+    response.completed_task_count = completed_task_count
+    response.overdue_task_count = overdue_task_count
+    response.completion_rate = completion_rate
+    return response
 
 
 def _renumber_project_lists(db: Session, project_id: int) -> List[ListModel]:
@@ -43,7 +88,11 @@ def create_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return create_project_with_owner(db=db, project_in=project_in, owner_id=current_user.id)
+    project = create_project_with_owner(db=db, project_in=project_in, owner_id=current_user.id)
+    response = ProjectResponse.model_validate(project)
+    response.my_role = "owner"
+    response.user_role = "owner"
+    return response
 
 
 @router.get("", response_model=List[ProjectResponse])
@@ -55,110 +104,121 @@ def list_my_projects(
     limit: int = Query(100, ge=1, le=1000),
     status: Optional[str] = Query(None, pattern="^(active|completed|archived)$"),
 ):
-    """Danh sách dự án mà người dùng hiện tại là thành viên (chưa bị xoá mềm), có phân trang và lọc trạng thái"""
+    """Danh sách dự án mà người dùng hiện tại là thành viên (chưa bị xoá mềm), có phân trang, lọc trạng thái và vai trò của tôi trong mỗi dự án"""
     query = (
         query_active_projects(db)
         .join(ProjectMember, ProjectMember.project_id == Project.id)
         .filter(ProjectMember.user_id == current_user.id)
+        .add_columns(ProjectMember.role)
     )
     if status:
         query = query.filter(Project.status == status)
 
     total = query.count()
-    projects = query.order_by(Project.created_at.desc(), Project.id.desc()).offset(skip).limit(limit).all()
+    rows = query.order_by(Project.created_at.desc(), Project.id.desc()).offset(skip).limit(limit).all()
     response.headers["X-Total-Count"] = str(total)
-    return projects
+
+    project_ids = [p.id for p, _ in rows]
+    member_counts = {}
+    task_counts = {}
+    if project_ids:
+        member_counts = dict(
+            db.query(ProjectMember.project_id, func.count())
+            .filter(ProjectMember.project_id.in_(project_ids))
+            .group_by(ProjectMember.project_id)
+            .all()
+        )
+        # Đếm task khớp quy ước endpoint detail: chỉ tính task chưa bị xoá mềm
+        task_counts = dict(
+            db.query(Task.project_id, func.count())
+            .filter(Task.project_id.in_(project_ids), Task.is_deleted.is_(False))
+            .group_by(Task.project_id)
+            .all()
+        )
+
+    results = []
+    for project, role in rows:
+        item = ProjectResponse.model_validate(project)
+        item.my_role = role
+        item.user_role = role
+        item.member_count = member_counts.get(project.id, 0)
+        item.task_count = task_counts.get(project.id, 0)
+        results.append(item)
+    return results
 
 
 @router.get("/summary", response_model=List[ProjectDetailResponse])
-def list_project_summaries(
+def list_my_projects_summary(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Return dashboard project metrics with batched counts for the current member."""
-    projects = (
-        query_active_projects(db)
+    """Danh sách dự án của người dùng hiện tại kèm thống kê số thành viên, tiến độ công việc và vai trò"""
+    # Tự động khôi phục các dự án bị nút "Lưu trữ" cũ gọi nhầm xoá mềm (deleted_at != NULL khi status != 'archived')
+    accidentally_deleted = (
+        db.query(Project)
         .join(ProjectMember, ProjectMember.project_id == Project.id)
-        .filter(ProjectMember.user_id == current_user.id)
+        .filter(
+            ProjectMember.user_id == current_user.id,
+            Project.deleted_at.isnot(None),
+            Project.status != "archived",
+        )
+        .all()
+    )
+    if accidentally_deleted:
+        for p in accidentally_deleted:
+            p.deleted_at = None
+            p.status = "archived"
+        db.commit()
+
+    rows = (
+        db.query(Project, ProjectMember.role)
+        .join(ProjectMember, ProjectMember.project_id == Project.id)
+        .filter(Project.deleted_at.is_(None), ProjectMember.user_id == current_user.id)
         .order_by(Project.created_at.desc(), Project.id.desc())
         .all()
     )
-    if not projects:
-        return []
-
-    project_ids = [project.id for project in projects]
-    member_rows = (
-        db.query(ProjectMember.project_id, func.count(ProjectMember.user_id))
-        .filter(ProjectMember.project_id.in_(project_ids))
-        .group_by(ProjectMember.project_id)
-        .all()
-    )
-    member_counts = {project_id: count for project_id, count in member_rows}
-    user_roles = {
-        project_id: role
-        for project_id, role in db.query(ProjectMember.project_id, ProjectMember.role)
-        .filter(ProjectMember.project_id.in_(project_ids), ProjectMember.user_id == current_user.id)
-        .all()
-    }
-
-    task_rows = (
-        db.query(
-            Task.project_id,
-            func.count(Task.id),
-            func.sum(case((ListModel.is_done_column.is_(True), 1), else_=0)),
-        )
-        .join(ListModel, ListModel.id == Task.list_id)
-        .filter(Task.project_id.in_(project_ids), Task.is_deleted.is_(False))
-        .group_by(Task.project_id)
-        .all()
-    )
-    task_counts = {project_id: (total, completed or 0) for project_id, total, completed in task_rows}
-
-    summaries = []
-    for project in projects:
-        total, completed = task_counts.get(project.id, (0, 0))
-        summary = ProjectDetailResponse.model_validate(project)
-        summary.member_count = member_counts.get(project.id, 0)
-        summary.task_count = total
-        summary.completed_task_count = completed
-        summary.completion_rate = round(completed / total * 100, 2) if total else 0
-        summary.user_role = user_roles.get(project.id)
-        summaries.append(summary)
-    return summaries
+    return [_build_project_detail(db, proj, role) for proj, role in rows]
 
 
-@router.get("/dashboard/summary", response_model=DashboardSummaryResponse)
+@router.get("/dashboard/summary", response_model=ProjectDashboardSummaryResponse)
 def get_dashboard_summary(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """Thống kê tổng quan Dashboard cho người dùng hiện tại"""
     active_project_count = (
         query_active_projects(db)
         .join(ProjectMember, ProjectMember.project_id == Project.id)
         .filter(ProjectMember.user_id == current_user.id, Project.status == "active")
         .count()
     )
-    task_counts = (
-        db.query(
-            func.count(Task.id),
-            func.sum(case((ListModel.is_done_column.is_(False), 1), else_=0)),
-            func.sum(case((ListModel.is_done_column.is_(True), 1), else_=0)),
-        )
-        .join(Project, Project.id == Task.project_id)
+
+    assigned_tasks = (
+        db.query(Task, ListModel.is_done_column)
         .join(TaskAssignee, TaskAssignee.task_id == Task.id)
+        .join(Project, Project.id == Task.project_id)
         .join(ListModel, ListModel.id == Task.list_id)
+        .join(
+            ProjectMember,
+            (ProjectMember.project_id == Project.id) & (ProjectMember.user_id == current_user.id),
+        )
         .filter(
             TaskAssignee.user_id == current_user.id,
             Task.is_deleted.is_(False),
             Project.deleted_at.is_(None),
         )
-        .one()
+        .all()
     )
-    return DashboardSummaryResponse(
+
+    completed_task_count = sum(
+        1 for task, is_done_col in assigned_tasks if task.completed_at is not None or bool(is_done_col)
+    )
+    pending_task_count = len(assigned_tasks) - completed_task_count
+
+    return ProjectDashboardSummaryResponse(
         active_project_count=active_project_count,
-        assigned_task_count=task_counts[0] or 0,
-        pending_task_count=task_counts[1] or 0,
-        completed_task_count=task_counts[2] or 0,
+        pending_task_count=pending_task_count,
+        completed_task_count=completed_task_count,
     )
 
 
@@ -169,23 +229,7 @@ def get_project_detail(
     data: tuple[Project, ProjectMember] = Depends(get_project_and_membership),
 ):
     project, member = data
-    response = ProjectDetailResponse.model_validate(project)
-    response.member_count = db.query(ProjectMember).filter(ProjectMember.project_id == project_id).count()
-    response.user_role = member.role
-
-    active_tasks_query = (
-        db.query(Task)
-        .join(ListModel, ListModel.id == Task.list_id)
-        .filter(Task.project_id == project_id, Task.is_deleted.is_(False))
-    )
-    task_count = active_tasks_query.count()
-    completed_task_count = active_tasks_query.filter(ListModel.is_done_column.is_(True)).count()
-    completion_rate = round((completed_task_count / task_count) * 100, 2) if task_count > 0 else 0.0
-
-    response.task_count = task_count
-    response.completed_task_count = completed_task_count
-    response.completion_rate = completion_rate
-    return response
+    return _build_project_detail(db, project, member.role)
 
 
 @router.get("/{project_id}/board", response_model=ProjectBoardResponse)
@@ -194,50 +238,31 @@ def get_project_board(
     db: Session = Depends(get_db),
     data: tuple[Project, ProjectMember] = Depends(get_project_and_membership),
 ):
-    """Trả về toàn bộ cột, task và avatar người thực hiện của một bảng Kanban.
-
-    ``selectinload`` gộp dữ liệu assignee/user theo lô, tránh truy vấn N+1 khi
-    một bảng có nhiều task.
-    """
+    """Lấy toàn bộ cột (lists) và công việc (tasks kèm người thực hiện, nhãn) cho bảng Kanban"""
+    project, _ = data
     lists = (
         db.query(ListModel)
         .filter(ListModel.project_id == project_id)
         .order_by(ListModel.position.asc(), ListModel.id.asc())
         .all()
     )
+    done_list_ids = {lst.id for lst in lists if lst.is_done_column}
     tasks = (
         db.query(Task)
-        .options(selectinload(Task.assignees).joinedload(TaskAssignee.user))
         .filter(Task.project_id == project_id, Task.is_deleted.is_(False))
-        .order_by(Task.list_id.asc(), Task.position.asc(), Task.id.asc())
+        .order_by(Task.position.asc(), Task.id.asc())
         .all()
     )
-
+    dirty = False
+    for t in tasks:
+        if t.list_id not in done_list_ids and t.completed_at is not None:
+            t.completed_at = None
+            dirty = True
+    if dirty:
+        db.commit()
     return ProjectBoardResponse(
-        lists=lists,
-        tasks=[
-            BoardTaskResponse(
-                id=task.id,
-                list_id=task.list_id,
-                title=task.title,
-                priority=task.priority,
-                position=task.position,
-                created_by=task.created_by,
-                due_date=task.due_date,
-                completed_at=task.completed_at,
-                assignees=[
-                    TaskAssigneeResponse(
-                        user_id=assignment.user_id,
-                        assigned_at=assignment.assigned_at,
-                        user_email=assignment.user.email if assignment.user else None,
-                        user_full_name=assignment.user.full_name if assignment.user else None,
-                        user_avatar_url=assignment.user.avatar_url if assignment.user else None,
-                    )
-                    for assignment in task.assignees
-                ],
-            )
-            for task in tasks
-        ],
+        lists=[ListResponse.model_validate(lst) for lst in lists],
+        tasks=[_build_task_detail_response(db, t) for t in tasks],
     )
 
 
@@ -250,14 +275,17 @@ def update_project(
         require_project_roles("owner", "manager", allow_read_only_when_inactive=True)
     ),
 ):
-    project, _ = data
+    project, member = data
 
     update_data = project_update.model_dump(exclude_unset=True)
 
     # Dự án completed/archived là chỉ đọc: chỉ cho phép đổi trạng thái.
     # Muốn sửa các trường khác phải mở lại 'active' (có thể gửi kèm trong cùng request).
     if project.status in ("completed", "archived") and update_data.get("status") != "active":
-        non_status_fields = {k for k in update_data.keys() if k != "status"}
+        non_status_fields = {
+            k for k, v in update_data.items()
+            if k != "status" and getattr(project, k, None) != v
+        }
         if non_status_fields:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -277,7 +305,10 @@ def update_project(
 
     db.commit()
     db.refresh(project)
-    return project
+    response = ProjectResponse.model_validate(project)
+    response.my_role = member.role
+    response.user_role = member.role
+    return response
 
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -289,6 +320,7 @@ def soft_delete_project(
     ),
 ):
     project, _ = data
+    project.status = "archived"
     project.deleted_at = func.now()
     db.commit()
     return None
@@ -329,26 +361,18 @@ def create_list(
     )
 
     is_done = bool(list_in.is_done_column)
-    if not existing_lists:
-        # Nếu dự án chưa có cột nào, cột đầu tiên mặc định cần đảm bảo có cột hoàn thành
-        is_done = bool(list_in.is_done_column)
 
     if is_done:
-        # Đảm bảo mỗi dự án chỉ có đúng 1 cột hoàn thành
-        previous_done_ids = [
-            item.id
-            for item in db.query(ListModel.id)
-            .filter(ListModel.project_id == project_id, ListModel.is_done_column.is_(True))
-            .all()
-        ]
-        if previous_done_ids:
-            db.query(Task).filter(Task.list_id.in_(previous_done_ids), Task.is_deleted.is_(False)).update(
-                {Task.completed_at: None}, synchronize_session=False
-            )
+        # Đảm bảo mỗi dự án chỉ có đúng 1 cột hoàn thành và xoá completed_at ở các cột cũ
         db.query(ListModel).filter(
             ListModel.project_id == project_id,
             ListModel.is_done_column.is_(True),
         ).update({ListModel.is_done_column: False}, synchronize_session=False)
+        db.query(Task).filter(
+            Task.project_id == project_id,
+            Task.is_deleted.is_(False),
+            Task.completed_at.isnot(None),
+        ).update({Task.completed_at: None}, synchronize_session=False)
 
     target_pos = list_in.position if list_in.position is not None else len(existing_lists)
     target_pos = max(0, min(target_pos, len(existing_lists)))
@@ -433,45 +457,31 @@ def update_list(
 
     update_data = list_update.model_dump(exclude_unset=True)
 
-    # Xử lý đánh dấu cột hoàn thành (mỗi dự án đúng một cột is_done_column)
-    if "is_done_column" in update_data:
-        new_is_done = update_data["is_done_column"]
+    # Xử lý đánh dấu / bỏ đánh dấu cột hoàn thành và đồng bộ completed_at của các task
+    if "is_done_column" in update_data and update_data["is_done_column"] is not None:
+        new_is_done = bool(update_data["is_done_column"])
         if new_is_done is False and lst.is_done_column:
-            other_done = (
-                db.query(ListModel)
-                .filter(
-                    ListModel.project_id == project_id,
-                    ListModel.id != list_id,
-                    ListModel.is_done_column.is_(True),
-                )
-                .first()
-            )
-            if not other_done:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Mỗi dự án phải có đúng một cột hoàn thành. Hãy đặt cột khác làm cột hoàn thành trước.",
-                )
+            lst.is_done_column = False
+            # Khi bỏ tick cột hoàn thành -> xoá trạng thái completed_at của các task trong cột này
             db.query(Task).filter(
                 Task.list_id == list_id,
                 Task.is_deleted.is_(False),
+                Task.completed_at.isnot(None),
             ).update({Task.completed_at: None}, synchronize_session=False)
         elif new_is_done is True and not lst.is_done_column:
-            previous_done_lists = (
-                db.query(ListModel.id)
-                .filter(ListModel.project_id == project_id, ListModel.is_done_column.is_(True))
-                .all()
-            )
-            previous_done_ids = [item.id for item in previous_done_lists]
-            if previous_done_ids:
-                db.query(Task).filter(Task.list_id.in_(previous_done_ids), Task.is_deleted.is_(False)).update(
-                    {Task.completed_at: None}, synchronize_session=False
-                )
             db.query(ListModel).filter(
                 ListModel.project_id == project_id,
                 ListModel.id != list_id,
                 ListModel.is_done_column.is_(True),
             ).update({ListModel.is_done_column: False}, synchronize_session=False)
             lst.is_done_column = True
+            # Xoá completed_at của các task nằm ở các cột không còn là cột hoàn thành
+            db.query(Task).filter(
+                Task.project_id == project_id,
+                Task.list_id != list_id,
+                Task.is_deleted.is_(False),
+                Task.completed_at.isnot(None),
+            ).update({Task.completed_at: None}, synchronize_session=False)
             # Tự cập nhật completed_at cho các task đang ở trong cột hoàn thành mới này
             now = datetime.now(timezone.utc)
             db.query(Task).filter(

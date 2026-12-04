@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List
-from datetime import datetime
+from datetime import datetime, timezone
 
 from app.db.session import get_db
 from app.core.permissions import require_project_roles
@@ -39,8 +39,8 @@ def list_invitations(
     db: Session = Depends(get_db),
     data: tuple[Project, ProjectMember] = Depends(require_project_roles("owner", "manager")),
 ):
-    _, _ = data
-    now = datetime.utcnow()
+    project, _ = data
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     invitations = (
         db.query(ProjectInvitation)
         .filter(ProjectInvitation.project_id == project_id)
@@ -64,7 +64,7 @@ def cancel_invitation(
     db: Session = Depends(get_db),
     data: tuple[Project, ProjectMember] = Depends(require_project_roles("owner", "manager")),
 ):
-    project, member = data
+    project, _ = data
     invitation = (
         db.query(ProjectInvitation)
         .filter(
@@ -76,10 +76,8 @@ def cancel_invitation(
     )
     if not invitation:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lời mời không tồn tại hoặc đã được xử lý")
-    if member.role == "manager" and invitation.role == "manager":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Manager không thể huỷ lời mời dành cho Manager")
 
     invitation.status = "cancelled"
-    invitation.responded_at = datetime.utcnow()
+    invitation.responded_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
     return None

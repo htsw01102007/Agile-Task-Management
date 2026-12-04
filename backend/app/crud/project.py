@@ -1,8 +1,11 @@
+import json
 import hashlib
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 from fastapi import HTTPException, status
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, Query
 
 from app.models.user import User
@@ -12,6 +15,7 @@ from app.models.project_invitation import ProjectInvitation
 from app.models.list import ListModel
 from app.models.notification import Notification
 from app.models.activity_log import ActivityLog
+from app.core.ws_manager import notify_user_sync
 from app.schemas.project import ProjectCreate
 from app.schemas.project_invitation import InvitationCreate
 
@@ -107,17 +111,16 @@ def transfer_project_ownership(
         target_member.role = "owner"
         project.owner_id = new_owner_id
 
-        db.add(
-            Notification(
-                user_id=new_owner_id,
-                type="member_role_changed",
-                title=f"Bạn đã trở thành Owner của dự án '{project.name}'",
-                message=f"Quyền sở hữu dự án '{project.name}' đã được chuyển cho bạn.",
-                entity_type="project",
-                entity_id=project.id,
-                project_id=project.id,
-            )
+        notif = Notification(
+            user_id=new_owner_id,
+            type="member_role_changed",
+            title=f"Bạn đã trở thành Owner của dự án '{project.name}'",
+            message=f"Quyền sở hữu dự án '{project.name}' đã được chuyển cho bạn.",
+            entity_type="project",
+            entity_id=project.id,
+            project_id=project.id,
         )
+        db.add(notif)
         db.add(
             ActivityLog(
                 project_id=project.id,
@@ -125,12 +128,26 @@ def transfer_project_ownership(
                 entity_type="project",
                 entity_id=project.id,
                 action="ownership_transferred",
-                old_value=f'{{"owner_id": {old_owner_id}}}',
-                new_value=f'{{"owner_id": {new_owner_id}}}',
+                old_value=json.dumps({"owner_id": old_owner_id}),
+                new_value=json.dumps({"owner_id": new_owner_id}),
             )
         )
         db.commit()
         db.refresh(target_member)
+        db.refresh(notif)
+        notify_user_sync(
+            new_owner_id,
+            "notification_created",
+            {
+                "id": notif.id,
+                "type": notif.type,
+                "title": notif.title,
+                "message": notif.message,
+                "entity_type": notif.entity_type,
+                "entity_id": notif.entity_id,
+                "project_id": notif.project_id,
+            },
+        )
         return target_member
     except Exception:
         db.rollback()
@@ -173,14 +190,12 @@ def create_project_invitation(
 
     normalized_email = invitation_in.invitee_email.strip().lower()
 
+    # Khoá dòng project để tuần tự hoá các yêu cầu mời đồng thời vào cùng dự án
+    db.query(Project.id).filter(Project.id == project.id).with_for_update().first()
+
     # 1. Kiểm tra nếu email đã là thành viên trong dự án
-    existing_user = db.query(User).filter(User.email == normalized_email).first()
+    existing_user = db.query(User).filter(func.lower(User.email) == normalized_email).first()
     if existing_user:
-        if not existing_user.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Không thể mời tài khoản đang bị khoá",
-            )
         is_member = (
             db.query(ProjectMember)
             .filter(
@@ -196,12 +211,12 @@ def create_project_invitation(
             )
 
     # 2. Chống mời trùng: Kiểm tra trong service xem đã có lời mời pending cho email này chưa
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
     pending_invitations = (
         db.query(ProjectInvitation)
         .filter(
             ProjectInvitation.project_id == project.id,
-            ProjectInvitation.invitee_email == normalized_email,
+            func.lower(ProjectInvitation.invitee_email) == normalized_email,
             ProjectInvitation.status == "pending",
         )
         .all()
@@ -214,6 +229,8 @@ def create_project_invitation(
             )
         else:
             pending_inv.status = "expired"
+    # Ghi trạng thái 'expired' trước khi INSERT lời mời mới (tránh vướng ràng buộc UNIQUE pending)
+    db.flush()
 
     # 3. Sinh raw_token (để gửi email) và lưu bản băm SHA-256 hex (64 ký tự) vào DB
     raw_token, token_hash = generate_invitation_token_pair()
@@ -230,20 +247,27 @@ def create_project_invitation(
         expires_at=expires_at,
     )
     db.add(invitation)
-    db.flush()
-
-    if existing_user:
-        db.add(
-            Notification(
-                user_id=existing_user.id,
-                type="invitation_sent",
-                title=f"Lời mời tham gia dự án: {project.name}",
-                message=f"Bạn được mời tham gia dự án '{project.name}' với vai trò '{invitation_in.role}'.",
-                entity_type="invitation",
-                entity_id=invitation.id,
-                project_id=project.id,
-            )
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Đã có lời mời đang chờ phản hồi (pending) cho email này trong dự án",
         )
+
+    notif = None
+    if existing_user:
+        notif = Notification(
+            user_id=existing_user.id,
+            type="invitation_sent",
+            title=f"Lời mời tham gia dự án: {project.name}",
+            message=f"Bạn được mời tham gia dự án '{project.name}' với vai trò '{invitation_in.role}'.",
+            entity_type="invitation",
+            entity_id=invitation.id,
+            project_id=project.id,
+        )
+        db.add(notif)
 
     db.add(
         ActivityLog(
@@ -252,12 +276,27 @@ def create_project_invitation(
             entity_type="invitation",
             entity_id=invitation.id,
             action="created",
-            new_value=f'{{"invitee_email": "{normalized_email}", "role": "{invitation_in.role}"}}',
+            new_value=json.dumps({"invitee_email": normalized_email, "role": invitation_in.role}, ensure_ascii=False),
         )
     )
 
     db.commit()
     db.refresh(invitation)
+    if existing_user and notif is not None:
+        db.refresh(notif)
+        notify_user_sync(
+            existing_user.id,
+            "notification_created",
+            {
+                "id": notif.id,
+                "type": notif.type,
+                "title": notif.title,
+                "message": notif.message,
+                "entity_type": notif.entity_type,
+                "entity_id": notif.entity_id,
+                "project_id": notif.project_id,
+            },
+        )
     return invitation, raw_token
 
 
@@ -271,3 +310,4 @@ def find_invitation_by_token(db: Session, token_input: str) -> Optional[ProjectI
     if not invitation and len(token_input) == 64:
         invitation = db.query(ProjectInvitation).filter(ProjectInvitation.token == token_input).first()
     return invitation
+

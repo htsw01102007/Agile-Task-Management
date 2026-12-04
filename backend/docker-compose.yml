@@ -4,13 +4,19 @@ services:
     container_name: task_management_mysql
     restart: unless-stopped
     environment:
-      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-Minh01052007.}
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-}
       MYSQL_DATABASE: ${DB_NAME:-task_project_management}
     ports:
       - "3306:3306"
     volumes:
       - mysql_data:/var/lib/mysql
       - ./sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_PASSWORD:-}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
     networks:
       - app_network
 
@@ -19,18 +25,17 @@ services:
     container_name: task_management_backend
     restart: unless-stopped
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     environment:
+      ENV: ${ENV:-development}
       DB_HOST: db
       DB_PORT: 3306
       DB_USER: root
-      DB_PASSWORD: ${DB_PASSWORD:-Minh01052007.}
+      DB_PASSWORD: ${DB_PASSWORD:-}
       DB_NAME: ${DB_NAME:-task_project_management}
-      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
-      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
-      ADMIN_FULL_NAME: ${ADMIN_FULL_NAME:-Quản trị hệ thống}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       SECRET_KEY: ${SECRET_KEY:-super-secret-key}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
     ports:
       - "8000:8000"
     networks:
@@ -42,3 +47,4 @@ volumes:
 networks:
   app_network:
     driver: bridge
+

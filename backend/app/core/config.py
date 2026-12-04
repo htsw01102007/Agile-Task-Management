@@ -1,13 +1,27 @@
-from urllib.parse import quote_plus
 from pathlib import Path
+from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+# Chỉ chứa placeholder chung chung, KHÔNG nhúng secret thật vào code
+_INSECURE_DEFAULT_SECRETS = {
+    "",
+    "super-secret-key",
+    "changeme",
+}
+_INSECURE_DEFAULT_DB_PASSWORDS = {
+    "",
+    "changeme",
+}
+
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+_ROOT_DIR = _BACKEND_DIR.parent
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=PROJECT_ROOT / ".env",
+        env_file=(str(_ROOT_DIR / ".env"), str(_BACKEND_DIR / ".env"), ".env"),
         env_file_encoding="utf-8",
         extra="ignore"
     )
@@ -15,17 +29,17 @@ class Settings(BaseSettings):
     APP_NAME: str = "Task Project Management API"
     ENV: str = "development"
 
-    # MySQL Database credentials
+    # MySQL Database credentials — mật khẩu thật đặt trong .env (gitignored)
     DB_HOST: str = "127.0.0.1"
     DB_PORT: int = 3306
     DB_USER: str = "root"
-    DB_PASSWORD: str = "123456"
+    DB_PASSWORD: str = ""
     DB_NAME: str = "task_project_management"
 
-    # JWT Security
-    SECRET_KEY: str = "gfgdgdfuhgfgfhhfhgjjghjghjgjhgjhgkdgdfn"
+    # JWT Security — SECRET_KEY thật đặt trong .env (gitignored)
+    SECRET_KEY: str = "agile-workspace-dev-secret-key-2026-min-32-chars-long"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     PASSWORD_RESET_EXPIRE_MINUTES: int = 30
 
@@ -35,14 +49,9 @@ class Settings(BaseSettings):
     GOOGLE_REDIRECT_URI: str = "http://localhost:8000/api/auth/google/callback"
 
     # Frontend / CORS
-    FRONTEND_URL: str = "http://localhost:5173"
+    FRONTEND_URL: str = "http://localhost:5500/frontend"
     CORS_ORIGINS: str = "*"
-
-    # First system administrator; set these values in the repository-root .env.
-    ADMIN_EMAIL: str = ""
-    ADMIN_USERNAME: str = ""
-    ADMIN_FULL_NAME: str = "Quản trị hệ thống"
-    ADMIN_PASSWORD: str = ""
+    UPLOAD_DIR: str = str(Path(__file__).resolve().parents[2] / "uploads")
 
     @property
     def database_url(self) -> str:
@@ -61,5 +70,26 @@ class Settings(BaseSettings):
             origins.append(self.FRONTEND_URL)
         return origins
 
+    @property
+    def cors_allow_credentials(self) -> bool:
+        return self.cors_origin_list != ["*"]
+
+    def validate_production_settings(self) -> None:
+        """Chặn khởi động ở môi trường production nếu còn cấu hình mặc định không an toàn."""
+        if self.ENV.strip().lower() != "production":
+            return
+
+        errors: list[str] = []
+        if self.SECRET_KEY.strip() in _INSECURE_DEFAULT_SECRETS or len(self.SECRET_KEY.strip()) < 32:
+            errors.append("SECRET_KEY phải được cấu hình riêng (>= 32 ký tự) ở môi trường production")
+        if self.DB_PASSWORD in _INSECURE_DEFAULT_DB_PASSWORDS:
+            errors.append("DB_PASSWORD không được để trống hoặc dùng mật khẩu mặc định ở môi trường production")
+        if self.CORS_ORIGINS.strip() == "*" or "*" in self.cors_origin_list:
+            errors.append("CORS_ORIGINS không được dùng '*' ở môi trường production")
+
+        if errors:
+            raise RuntimeError("Cấu hình production không an toàn: " + "; ".join(errors))
+
 
 settings = Settings()
+

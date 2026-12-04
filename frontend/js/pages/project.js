@@ -1,15 +1,18 @@
 const boardElement = document.getElementById("board");
+const tablePanel = document.getElementById("table-panel");
+const tableBody = document.getElementById("project-table-body");
 const summaryElement = document.getElementById("board-summary");
 const retryButton = document.getElementById("retry-board");
 const newTaskButton = document.getElementById("new-task-button");
 const teamButton = document.getElementById("team-button");
 const searchInput = document.getElementById("task-search");
 const priorityFilter = document.getElementById("priority-filter");
+const assigneeFilter = document.getElementById("assignee-filter");
 const taskDialog = document.getElementById("task-dialog");
 const taskForm = document.getElementById("task-form");
 const teamDialog = document.getElementById("team-dialog");
 const trashDialog = document.getElementById("trash-dialog");
-const priorityNames = { low: "Thấp", medium: "Trung bình", high: "Cao", urgent: "Khẩn" };
+const priorityNames = { low: "Thấp", medium: "Trung bình", high: "Cao", urgent: "Khẩn cấp" };
 
 const requestedProjectId = new URLSearchParams(window.location.search).get("project");
 let projectId = /^\d+$/.test(requestedProjectId || "") ? Number(requestedProjectId) : NaN;
@@ -17,10 +20,12 @@ let projectData = null;
 let boardData = null;
 let currentUser = null;
 let members = [];
+let projectLabels = [];
 let currentTask = null;
 let savingTask = false;
 let canEdit = false;
 let canManageLists = false;
+let activeTab = "board";
 
 function initials(name = "?") {
   return name.trim().split(/\s+/).slice(-2).map((part) => part[0]).join("").toUpperCase();
@@ -35,7 +40,9 @@ function priorityText(priority) {
 }
 
 function isTaskDone(task) {
-  return Boolean(task.completed_at) || boardData.lists.some((list) => list.id === task.list_id && list.is_done_column);
+  const list = boardData?.lists?.find((item) => item.id === task.list_id);
+  if (list) return Boolean(list.is_done_column);
+  return Boolean(task.completed_at);
 }
 
 function formatDueDate(value, completed) {
@@ -81,11 +88,38 @@ function taskMarkup(task) {
   const completed = isTaskDone(task);
   const due = formatDueDate(task.due_date, completed);
   const priority = priorityNames[task.priority] ? task.priority : "medium";
+  const labelChips = (task.labels || []).map((lb) => `
+    <span class="task-label-chip" style="background:${escapeHtml(lb.label_color || "#64748b")}22;color:${escapeHtml(lb.label_color || "#64748b")};border:1px solid ${escapeHtml(lb.label_color || "#64748b")}55;">
+      ${escapeHtml(lb.label_name)}
+    </span>`).join("");
   return `<article class="task-card${completed ? " completed-task" : ""}" tabindex="0" draggable="${canEdit}" data-task-id="${task.id}">
+    <div class="task-card-header">
+      <span class="task-id-badge">#${task.id}</span>
+      <span class="priority priority-${priority}">↑ ${escapeHtml(priorityText(task.priority))}</span>
+    </div>
+    ${labelChips ? `<div class="task-labels-row">${labelChips}</div>` : ""}
     <h3>${escapeHtml(task.title)}</h3>
-    <div class="task-card-meta"><span class="priority priority-${priority}">↑ ${escapeHtml(priorityText(task.priority))}</span><span class="task-date${due.overdue ? " overdue" : ""}">${due.text}</span></div>
-    <div class="task-footer">${assigneeMarkup(task.assignees)}</div>
+    ${task.description ? `<p class="task-desc-preview">${escapeHtml(task.description)}</p>` : ""}
+    <div class="task-footer">
+      <span class="task-date${due.overdue ? " overdue" : ""}">${due.text}</span>
+      ${assigneeMarkup(task.assignees)}
+    </div>
   </article>`;
+}
+
+function populateAssigneeFilter() {
+  if (!assigneeFilter || !boardData) return;
+  const current = assigneeFilter.value;
+  const seen = new Map();
+  boardData.tasks.forEach((task) => {
+    (task.assignees || []).forEach((a) => {
+      if (!seen.has(a.user_id)) {
+        seen.set(a.user_id, a.user_full_name || a.user_email || `Thành viên #${a.user_id}`);
+      }
+    });
+  });
+  assigneeFilter.innerHTML = `<option value="">Mọi thành viên</option><option value="unassigned" ${current === "unassigned" ? "selected" : ""}>Chưa giao cho ai</option>`
+    + [...seen.entries()].map(([uid, name]) => `<option value="${uid}" ${String(uid) === current ? "selected" : ""}>${escapeHtml(name)}</option>`).join("");
 }
 
 function renderInsights() {
@@ -98,17 +132,65 @@ function renderInsights() {
   const rate = boardData.tasks.length ? Math.round(completed / boardData.tasks.length * 100) : 0;
   document.getElementById("project-progress-label").textContent = `${rate}% hoàn thành`;
   document.getElementById("project-progress").value = rate;
-  document.getElementById("project-counts").textContent = `${completed}/${boardData.tasks.length} công việc`;
+  document.getElementById("project-counts").textContent = `${completed}/${boardData.tasks.length} công việc đã xong`;
+}
+
+function getFilteredTasks() {
+  const query = searchInput.value.trim().toLocaleLowerCase("vi");
+  const selectedPriority = priorityFilter.value;
+  const selectedAssignee = assigneeFilter?.value || "";
+  return boardData.tasks.filter((task) => {
+    const matchQuery = !query
+      || task.title.toLocaleLowerCase("vi").includes(query)
+      || `#${task.id}`.includes(query);
+    const matchPriority = !selectedPriority || task.priority === selectedPriority;
+    let matchAssignee = true;
+    if (selectedAssignee === "unassigned") {
+      matchAssignee = !(task.assignees && task.assignees.length);
+    } else if (selectedAssignee) {
+      matchAssignee = (task.assignees || []).some((a) => String(a.user_id) === selectedAssignee);
+    }
+    return matchQuery && matchPriority && matchAssignee;
+  });
+}
+
+function renderTableView(visibleTasks) {
+  if (!tableBody || !boardData) return;
+  const listMap = new Map(boardData.lists.map((l) => [l.id, l]));
+  if (!visibleTasks.length) {
+    tableBody.innerHTML = '<tr><td colspan="6" class="muted">Không có công việc nào khớp bộ lọc.</td></tr>';
+    return;
+  }
+  tableBody.innerHTML = visibleTasks.map((task) => {
+    const list = listMap.get(task.list_id);
+    const completed = isTaskDone(task);
+    const due = formatDueDate(task.due_date, completed);
+    return `<tr data-table-task-id="${task.id}" style="cursor:pointer;">
+      <td><span class="task-id-badge">#${task.id}</span></td>
+      <td><strong>${escapeHtml(task.title)}</strong></td>
+      <td><span class="role-badge ${completed ? "status-active" : ""}">${escapeHtml(list?.name || "—")}</span></td>
+      <td><span class="priority priority-${escapeHtml(task.priority)}">${escapeHtml(priorityText(task.priority))}</span></td>
+      <td>${assigneeMarkup(task.assignees)}</td>
+      <td><span class="task-date${due.overdue ? " overdue" : ""}">${escapeHtml(due.text)}</span></td>
+    </tr>`;
+  }).join("");
 }
 
 function renderBoard() {
   if (!boardData) return;
-  const query = searchInput.value.trim().toLocaleLowerCase("vi");
-  const selectedPriority = priorityFilter.value;
-  const visibleTasks = boardData.tasks.filter((task) => {
-    return (!query || task.title.toLocaleLowerCase("vi").includes(query))
-      && (!selectedPriority || task.priority === selectedPriority);
+
+  // Lưu lại vị trí cuộn của bảng và từng cột trước khi cập nhật DOM để chống giật/nháy
+  const prevBoardScrollLeft = boardElement.scrollLeft;
+  const prevColScrollTops = new Map();
+  boardElement.querySelectorAll(".board-column[data-list-id]").forEach((col) => {
+    const tasksContainer = col.querySelector(".column-tasks");
+    if (tasksContainer) {
+      prevColScrollTops.set(col.dataset.listId, tasksContainer.scrollTop);
+    }
   });
+
+  populateAssigneeFilter();
+  const visibleTasks = getFilteredTasks();
   const columns = [...boardData.lists].sort((a, b) => a.position - b.position || a.id - b.id);
   boardElement.innerHTML = columns.map((list) => {
     const tasks = visibleTasks.filter((task) => task.list_id === list.id)
@@ -116,28 +198,221 @@ function renderBoard() {
     const content = tasks.length ? tasks.map(taskMarkup).join("")
       : `<p class="board-empty">${visibleTasks.length ? "Chưa có công việc" : "Không có kết quả phù hợp"}</p>`;
     const listActions = canManageLists ? `<span class="column-actions">
-      <button type="button" class="column-action" data-list-action="rename" data-list-id="${list.id}" aria-label="Đổi tên cột">✎</button>
-      <button type="button" class="column-action" data-list-action="done" data-list-id="${list.id}" aria-label="Đặt cột hoàn thành">${list.is_done_column ? "✓" : "○"}</button>
-      <button type="button" class="column-action" data-list-action="delete" data-list-id="${list.id}" aria-label="Xoá cột">⋯</button>
+      <button type="button" class="column-action" data-list-action="rename" data-list-id="${list.id}" title="Đổi tên cột" aria-label="Đổi tên cột">${iconSvg("edit")}</button>
+      <button type="button" class="column-action" data-list-action="done" data-list-id="${list.id}" title="Đặt làm cột Hoàn thành" aria-label="Đặt cột hoàn thành">${list.is_done_column ? iconSvg("check") : iconSvg("circle")}</button>
+      <button type="button" class="column-action" data-list-action="delete" data-list-id="${list.id}" title="Xoá cột" aria-label="Xoá cột">${iconSvg("trash")}</button>
     </span>` : "";
-    const addTask = canEdit ? `<button type="button" class="add-task" data-create-task="${list.id}">＋ Thêm công việc</button>` : "";
+    const addTask = canEdit ? `<button type="button" class="add-task" data-create-task="${list.id}">${iconSvg("plus")} <span>Thêm công việc vào cột này</span></button>` : "";
     return `<section class="board-column${list.is_done_column ? " board-column-done" : ""}" data-list-id="${list.id}" aria-label="${escapeHtml(list.name)}" draggable="${canManageLists}">
       <div class="column-title" ${canManageLists ? 'data-list-drag-handle="true"' : ""}><span class="column-dot${list.is_done_column ? " done-dot" : ""}"></span><strong>${escapeHtml(list.name)}</strong><span class="count">${tasks.length}</span>${listActions}</div>
       <div class="column-tasks">${content}</div>${addTask}
     </section>`;
-  }).join("") + (canManageLists ? '<button type="button" id="add-list-button" class="add-list">＋ Thêm danh sách</button>' : "");
+  }).join("") + (canManageLists ? `<button type="button" id="add-list-button" class="add-list">${iconSvg("plus")} <span>Thêm cột trạng thái mới</span></button>` : "");
+
+  // Khôi phục vị trí cuộn ngay trong cùng frame
+  boardElement.scrollLeft = prevBoardScrollLeft;
+  boardElement.querySelectorAll(".board-column[data-list-id]").forEach((col) => {
+    const savedTop = prevColScrollTops.get(col.dataset.listId);
+    const tasksContainer = col.querySelector(".column-tasks");
+    if (tasksContainer && typeof savedTop === "number") {
+      tasksContainer.scrollTop = savedTop;
+    }
+  });
+
+  renderTableView(visibleTasks);
+  renderStatsView();
+
   const completedCount = boardData.tasks.filter(isTaskDone).length;
-  summaryElement.textContent = `${boardData.lists.length} cột · ${visibleTasks.length} công việc${visibleTasks.length !== boardData.tasks.length ? ` (lọc từ ${boardData.tasks.length})` : ""} · Hoàn thành ${boardData.tasks.length ? Math.round(completedCount / boardData.tasks.length * 100) : 0}%`;
+  summaryElement.textContent = `${boardData.lists.length} cột · Hiển thị ${visibleTasks.length}/${boardData.tasks.length} công việc · Tiến độ ${boardData.tasks.length ? Math.round(completedCount / boardData.tasks.length * 100) : 0}%`;
   renderInsights();
+}
+
+function renderStatsView() {
+  if (!boardData) return;
+  const statsPanel = document.getElementById("stats-panel");
+  if (!statsPanel) return;
+
+  const allTasks = boardData.tasks || [];
+  const totalTasks = allTasks.length;
+  const now = Date.now();
+  const completedTasks = allTasks.filter(isTaskDone).length;
+  const activeTasks = Math.max(0, totalTasks - completedTasks);
+  const overdueTasks = allTasks.filter((t) => !isTaskDone(t) && t.due_date && new Date(t.due_date).getTime() < now).length;
+
+  const donePct = totalTasks ? Math.round((completedTasks / totalTasks) * 100) : 0;
+  const activePct = totalTasks ? Math.round((activeTasks / totalTasks) * 100) : 0;
+  const overduePct = totalTasks ? Math.min(100, Math.round((overdueTasks / totalTasks) * 100)) : 0;
+
+  const doneLabel = document.getElementById("proj-stat-done-label");
+  const activeLabel = document.getElementById("proj-stat-active-label");
+  const overdueLabel = document.getElementById("proj-stat-overdue-label");
+  if (doneLabel) doneLabel.textContent = `${completedTasks}/${totalTasks} việc (${donePct}%)`;
+  if (activeLabel) activeLabel.textContent = `${activeTasks} việc (${activePct}%)`;
+  if (overdueLabel) overdueLabel.textContent = `${overdueTasks} việc`;
+
+  const doneBar = document.getElementById("proj-stat-done-bar");
+  const activeBar = document.getElementById("proj-stat-active-bar");
+  const overdueBar = document.getElementById("proj-stat-overdue-bar");
+  if (doneBar) doneBar.style.width = `${donePct}%`;
+  if (activeBar) activeBar.style.width = `${activePct}%`;
+  if (overdueBar) overdueBar.style.width = `${overduePct}%`;
+
+  // Xây dựng danh sách thành viên kết hợp từ members API và assignees trong tasks
+  const memberMap = new Map();
+  (members || []).forEach((m) => {
+    const u = m.user || {};
+    memberMap.set(m.user_id, {
+      user_id: m.user_id,
+      full_name: u.full_name || u.email || `Thành viên #${m.user_id}`,
+      email: u.email || "",
+      avatar_url: u.avatar_url || null,
+      role: m.role || "member",
+      tasks: [],
+    });
+  });
+
+  const unassignedTasks = [];
+  allTasks.forEach((task) => {
+    const assignees = task.assignees || [];
+    if (!assignees.length) {
+      unassignedTasks.push(task);
+      return;
+    }
+    assignees.forEach((a) => {
+      if (!memberMap.has(a.user_id)) {
+        memberMap.set(a.user_id, {
+          user_id: a.user_id,
+          full_name: a.user_full_name || a.user_email || `Thành viên #${a.user_id}`,
+          email: a.user_email || "",
+          avatar_url: a.user_avatar_url || null,
+          role: "member",
+          tasks: [],
+        });
+      }
+      memberMap.get(a.user_id).tasks.push(task);
+    });
+  });
+
+  const summarySpan = document.getElementById("member-stats-summary");
+  if (summarySpan) {
+    summarySpan.textContent = `${memberMap.size} thành viên · Tổng ${totalTasks} công việc trong dự án`;
+  }
+
+  const container = document.getElementById("member-stats-list");
+  if (!container) return;
+
+  const memberList = [...memberMap.values()].sort((a, b) => b.tasks.length - a.tasks.length);
+  if (unassignedTasks.length > 0) {
+    memberList.push({
+      user_id: "unassigned",
+      full_name: "Chưa giao cho thành viên",
+      email: "Các công việc chưa chỉ định người thực hiện",
+      avatar_url: null,
+      role: "unassigned",
+      tasks: unassignedTasks,
+    });
+  }
+
+  if (!memberList.length) {
+    container.innerHTML = '<p class="empty-state">Chưa có dữ liệu thành viên trong dự án.</p>';
+    return;
+  }
+
+  const roleLabels = {
+    owner: "Owner",
+    manager: "Manager",
+    member: "Member",
+    viewer: "Viewer",
+    unassigned: "Chưa phân công",
+  };
+
+  container.innerHTML = memberList.map((m) => {
+    const mTotal = m.tasks.length;
+    const mDone = m.tasks.filter(isTaskDone).length;
+    const mActive = Math.max(0, mTotal - mDone);
+    const mOverdue = m.tasks.filter((t) => !isTaskDone(t) && t.due_date && new Date(t.due_date).getTime() < now).length;
+
+    // Tỷ lệ khối lượng công việc của thành viên so với tổng công việc toàn dự án
+    const sharePct = totalTasks ? Math.round((mTotal / totalTasks) * 100) : 0;
+    // Tỷ lệ hoàn thành trên số việc thành viên được giao
+    const memberDonePct = mTotal ? Math.round((mDone / mTotal) * 100) : 0;
+    const memberActivePct = mTotal ? Math.round((mActive / mTotal) * 100) : 0;
+    const memberOverduePct = mTotal ? Math.min(100, Math.round((mOverdue / mTotal) * 100)) : 0;
+
+    const avatarHtml = m.avatar_url
+      ? `<img class="avatar avatar-small" src="${escapeHtml(m.avatar_url)}" alt="${escapeHtml(m.full_name)}">`
+      : `<span class="avatar avatar-small">${escapeHtml(m.user_id === "unassigned" ? "?" : initials(m.full_name))}</span>`;
+
+    return `<article class="member-stat-card">
+      <div class="member-stat-header">
+        <div class="member-stat-user">
+          ${avatarHtml}
+          <div>
+            <strong>${escapeHtml(m.full_name)}</strong>
+            ${m.email ? `<small>${escapeHtml(m.email)}</small>` : ""}
+          </div>
+        </div>
+        <div class="member-stat-badges">
+          <span class="role-badge">${escapeHtml(roleLabels[m.role] || m.role)}</span>
+          <span class="stat-pill"><strong>${sharePct}%</strong>&nbsp;khối lượng dự án (${mTotal}/${totalTasks} việc)</span>
+        </div>
+      </div>
+
+      <div class="health-bars member-health-bars">
+        <div class="health-row">
+          <div class="health-row-top">
+            <span>Tỷ lệ đảm nhận trong dự án</span>
+            <span>${mTotal}/${totalTasks} việc (${sharePct}%)</span>
+          </div>
+          <div class="health-track">
+            <div class="health-fill" style="width: ${sharePct}%; background: #8b5cf6;"></div>
+          </div>
+        </div>
+
+        <div class="health-row">
+          <div class="health-row-top">
+            <span>Hoàn thành</span>
+            <span>${mDone}/${mTotal} việc (${memberDonePct}%)</span>
+          </div>
+          <div class="health-track">
+            <div class="health-fill" style="width: ${memberDonePct}%; background: var(--ok);"></div>
+          </div>
+        </div>
+
+        <div class="health-row">
+          <div class="health-row-top">
+            <span>Đang triển khai</span>
+            <span>${mActive} việc (${memberActivePct}%)</span>
+          </div>
+          <div class="health-track">
+            <div class="health-fill" style="width: ${memberActivePct}%; background: var(--accent);"></div>
+          </div>
+        </div>
+
+        <div class="health-row">
+          <div class="health-row-top">
+            <span>Quá hạn cần xử lý</span>
+            <span>${mOverdue} việc</span>
+          </div>
+          <div class="health-track">
+            <div class="health-fill" style="width: ${memberOverduePct}%; background: var(--err);"></div>
+          </div>
+        </div>
+      </div>
+    </article>`;
+  }).join("");
 }
 
 function renderProject() {
   document.title = `${projectData.name} | Agile Workspace`;
   document.getElementById("project-title").textContent = projectData.name;
   document.getElementById("project-crumb").textContent = projectData.name;
-  document.getElementById("project-description").textContent = projectData.description || "";
+  document.getElementById("project-description").textContent = projectData.description || "Chưa có mô tả chi tiết cho dự án này.";
   document.getElementById("project-mark").textContent = initials(projectData.name);
   document.getElementById("project-status").textContent = statusText(projectData.status);
+  const roleBadge = document.getElementById("project-role-badge");
+  if (roleBadge) roleBadge.textContent = `Vai trò: ${(projectData.user_role || "member").toUpperCase()}`;
+
   const active = projectData.status === "active";
   canEdit = active && ["owner", "manager", "member"].includes(projectData.user_role);
   canManageLists = active && ["owner", "manager"].includes(projectData.user_role);
@@ -165,32 +440,42 @@ async function resolveProjectId() {
   return projectId;
 }
 
-async function loadBoard() {
-  renderLoading();
+async function loadBoard({ showSkeleton = false } = {}) {
+  // Chỉ hiện khung xương (skeleton) ở lần tải đầu tiên khi chưa có dữ liệu bảng
+  if (!boardData || showSkeleton) {
+    renderLoading();
+  }
   try {
     const id = await resolveProjectId();
-    const [project, board, user] = await Promise.all([
+    const [project, board, user, memberList] = await Promise.all([
       api.get(`/projects/${id}`),
       api.get(`/projects/${id}/board`),
-      api.get("/auth/me"),
+      currentUser ? Promise.resolve(currentUser) : api.get("/auth/me"),
+      api.get(`/projects/${id}/members`).catch(() => members),
     ]);
     projectData = project;
     boardData = board;
     currentUser = user;
+    if (Array.isArray(memberList)) members = memberList;
     renderProject();
     renderBoard();
+    connectProjectWebSocket(id);
     if (window.location.hash === "#activity") setProjectTab("activity");
+    else if (window.location.hash === "#table") setProjectTab("table");
+    else if (window.location.hash === "#stats") setProjectTab("stats");
     boardElement.setAttribute("aria-busy", "false");
     const taskId = Number(new URLSearchParams(window.location.search).get("task"));
     if (Number.isSafeInteger(taskId) && taskId > 0 && !taskDialog.open) await openTask(taskId, false);
   } catch (error) {
     boardElement.setAttribute("aria-busy", "false");
-    const loginLink = error.status === 401
-      ? `<a href="../pages/login.html?next=${encodeURIComponent(window.location.pathname + window.location.search)}">Đăng nhập để xem bảng dự án</a>`
-      : '<a href="../index.html">Về danh sách dự án</a>';
-    boardElement.innerHTML = `<div class="board-load-error"><strong>Không tải được bảng công việc.</strong><span>${escapeHtml(error.message)}</span>${loginLink}</div>`;
-    summaryElement.textContent = "Đã xảy ra lỗi khi tải dữ liệu.";
-    retryButton.hidden = false;
+    if (!boardData) {
+      const loginLink = error.status === 401
+        ? `<a href="../pages/login.html?next=${encodeURIComponent(window.location.pathname + window.location.search)}">Đăng nhập để xem bảng dự án</a>`
+        : '<a href="../index.html">Về danh sách dự án</a>';
+      boardElement.innerHTML = `<div class="board-load-error"><strong>Không tải được bảng công việc.</strong><span>${escapeHtml(error.message)}</span>${loginLink}</div>`;
+      summaryElement.textContent = "Đã xảy ra lỗi khi tải dữ liệu.";
+      retryButton.hidden = false;
+    }
     if (error.status === 401) window.location.assign(`../pages/login.html?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
   }
 }
@@ -210,6 +495,11 @@ function selectedAssigneeIds() {
   return Array.from(taskForm.elements.assignee_ids.selectedOptions).map((option) => Number(option.value));
 }
 
+function selectedLabelIds() {
+  if (!taskForm.elements.label_ids) return [];
+  return Array.from(taskForm.elements.label_ids.selectedOptions).map((option) => Number(option.value));
+}
+
 function populateTaskLists(selectedId) {
   taskForm.elements.list_id.innerHTML = boardData.lists
     .map((list) => `<option value="${list.id}" ${list.id === selectedId ? "selected" : ""}>${escapeHtml(list.name)}</option>`)
@@ -223,6 +513,15 @@ function populateAssignees(selectedIds = []) {
     .join("");
 }
 
+function populateLabels(selectedIds = []) {
+  if (!taskForm.elements.label_ids) return;
+  taskForm.elements.label_ids.innerHTML = projectLabels
+    .map((lb) => `<option value="${lb.id}" ${selectedIds.includes(lb.id) ? "selected" : ""}>${escapeHtml(lb.name)} (${escapeHtml(lb.color)})</option>`)
+    .join("");
+  const createLabelBtn = document.getElementById("create-label-btn");
+  if (createLabelBtn) createLabelBtn.hidden = !canManageLists;
+}
+
 function setTaskFormReadOnly(readOnly) {
   taskForm.querySelectorAll("input, textarea, select").forEach((input) => { input.disabled = readOnly; });
   document.getElementById("task-submit").hidden = readOnly;
@@ -231,12 +530,12 @@ function setTaskFormReadOnly(readOnly) {
 function openTaskForm(listId, task = null) {
   currentTask = task;
   taskForm.reset();
-  document.getElementById("task-dialog-title").textContent = task ? task.title : "Tạo công việc";
-  document.getElementById("task-dialog-context").textContent = task ? `CÔNG VIỆC #${task.id}` : "CÔNG VIỆC MỚI";
+  document.getElementById("task-dialog-title").textContent = task ? task.title : "Tạo công việc mới";
+  document.getElementById("task-dialog-context").textContent = task ? `CÔNG VIỆC #${task.id}` : "KHỞI TẠO CÔNG VIỆC";
   document.getElementById("task-submit").textContent = task ? "Lưu thay đổi" : "Tạo công việc";
   document.getElementById("task-delete").hidden = !task || !canDeleteTask(task);
   document.getElementById("task-completed-at").textContent = task?.completed_at ? `Hoàn thành: ${formatDueDate(task.completed_at, true).text}` : "";
-  document.getElementById("task-created-by").textContent = task ? `Người tạo: ${task.creator_name || `#${task.created_by}`}` : "";
+  document.getElementById("task-created-by").textContent = task ? `Mã người tạo: #${task.created_by}` : "";
   taskForm.elements.title.value = task?.title || "";
   taskForm.elements.description.value = task?.description || "";
   taskForm.elements.priority.value = task?.priority || "medium";
@@ -244,6 +543,7 @@ function openTaskForm(listId, task = null) {
   taskForm.elements.due_date.value = toDateTimeInput(task?.due_date);
   populateTaskLists(task?.list_id || listId || boardData.lists[0]?.id);
   populateAssignees((task?.assignees || []).map((assignee) => assignee.user_id));
+  populateLabels((task?.labels || []).map((lb) => lb.label_id));
   ["checklist-panel", "comments-panel", "attachments-panel"].forEach((id) => { document.getElementById(id).hidden = !task; });
   setTaskFormReadOnly(!canEdit);
   taskDialog.showModal();
@@ -262,9 +562,13 @@ function canDeleteTask(task) {
 
 async function openTask(taskId, updateUrl = true) {
   try {
-    const task = await api.get(`/projects/${projectId}/tasks/${taskId}`);
-    const memberPromise = members.length ? Promise.resolve(members) : api.get(`/projects/${projectId}/members`);
-    members = await memberPromise;
+    const [task, memberList, labelList] = await Promise.all([
+      api.get(`/projects/${projectId}/tasks/${taskId}`),
+      members.length ? Promise.resolve(members) : api.get(`/projects/${projectId}/members`),
+      projectLabels.length ? Promise.resolve(projectLabels) : api.get(`/projects/${projectId}/labels`),
+    ]);
+    members = memberList;
+    projectLabels = labelList;
     currentTask = task;
     if (updateUrl) {
       const url = new URL(window.location.href);
@@ -286,6 +590,30 @@ async function syncAssignees(taskId, selectedIds) {
   for (const id of removeIds) await api.delete(`/projects/${projectId}/tasks/${taskId}/assignees/${id}`);
 }
 
+async function syncLabels(taskId, selectedIds) {
+  const currentIds = new Set((currentTask?.labels || []).map((lb) => lb.label_id));
+  const desiredIds = new Set(selectedIds);
+  const addIds = [...desiredIds].filter((id) => !currentIds.has(id));
+  const removeIds = [...currentIds].filter((id) => !desiredIds.has(id));
+  if (addIds.length) await api.post(`/projects/${projectId}/tasks/${taskId}/labels`, { label_ids: addIds });
+  for (const id of removeIds) await api.delete(`/projects/${projectId}/tasks/${taskId}/labels/${id}`);
+}
+
+document.getElementById("create-label-btn")?.addEventListener("click", async () => {
+  const modalResult = await showLabelModal();
+  if (!modalResult) return;
+  try {
+    const created = await api.post(`/projects/${projectId}/labels`, modalResult);
+    projectLabels.push(created);
+    const currentSelected = selectedLabelIds();
+    currentSelected.push(created.id);
+    populateLabels(currentSelected);
+    showToast(`Đã tạo nhãn "${created.name}"`);
+  } catch (error) {
+    showToast(error.message, "error");
+  }
+});
+
 taskForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (savingTask || !canEdit) return;
@@ -295,17 +623,19 @@ taskForm.addEventListener("submit", async (event) => {
   try {
     const payload = buildTaskPayload();
     if (payload.start_date && payload.due_date && new Date(payload.due_date) < new Date(payload.start_date)) {
-      showToast("Hạn chót không được sớm hơn ngày bắt đầu", "error");
+      setFieldError(taskForm.elements.due_date, "Hạn hoàn thành không được sớm hơn thời gian bắt đầu.");
       return;
     }
     if (currentTask) {
       const taskId = currentTask.id;
       const assigneeIds = selectedAssigneeIds();
+      const labelIds = selectedLabelIds();
       await api.put(`/projects/${projectId}/tasks/${taskId}`, payload);
       try {
         await syncAssignees(taskId, assigneeIds);
+        await syncLabels(taskId, labelIds);
       } catch (error) {
-        showToast(`Đã lưu công việc nhưng chưa cập nhật người thực hiện: ${error.message}`, "error");
+        showToast(`Đã lưu công việc nhưng chưa cập nhật người thực hiện/nhãn: ${error.message}`, "error");
         await openTask(taskId, false);
         await loadBoard();
         return;
@@ -315,6 +645,7 @@ taskForm.addEventListener("submit", async (event) => {
       await loadBoard();
     } else {
       payload.assignee_ids = selectedAssigneeIds();
+      payload.label_ids = selectedLabelIds();
       const created = await api.post(`/projects/${projectId}/tasks`, payload);
       showToast("Đã tạo công việc");
       closeTaskDialog();
@@ -322,7 +653,9 @@ taskForm.addEventListener("submit", async (event) => {
       await openTask(created.id);
     }
   } catch (error) {
-    showToast(error.message, "error");
+    if (!applyApiErrorsToForm(taskForm, error)) {
+      showToast(error.message, "error");
+    }
   } finally {
     savingTask = false;
     submitButton.disabled = false;
@@ -353,10 +686,17 @@ window.addEventListener("popstate", () => {
 
 document.getElementById("task-delete").addEventListener("click", async () => {
   if (!currentTask || !canDeleteTask(currentTask)) return;
-  if (!confirm(`Xoá công việc "${currentTask.title}"? Công việc sẽ được chuyển vào thùng rác.`)) return;
+  const ok = await showConfirmModal({
+    eyebrow: "XOÁ CÔNG VIỆC",
+    title: `Xoá "${currentTask.title}"?`,
+    message: "Công việc sẽ được chuyển vào thùng rác của dự án và có thể khôi phục lại sau.",
+    confirmText: "Chuyển vào thùng rác",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.delete(`/projects/${projectId}/tasks/${currentTask.id}`);
-    showToast("Đã xoá công việc");
+    showToast("Đã chuyển công việc vào thùng rác");
     closeTaskDialog();
     await loadBoard();
   } catch (error) {
@@ -370,8 +710,8 @@ async function loadDeletedTasks() {
   try {
     const deleted = await api.get(`/projects/${projectId}/tasks/deleted`);
     container.innerHTML = deleted.length ? deleted.map((task) => `
-      <div class="team-row"><span class="team-person"><strong>${escapeHtml(task.title)}</strong><small>Đã xoá ${escapeHtml(task.deleted_at ? formatDateTime(task.deleted_at) : "")}</small></span><button class="btn btn-small" type="button" data-restore-task="${task.id}">Khôi phục</button></div>`).join("")
-      : '<p class="muted">Thùng rác đang trống.</p>';
+      <div class="team-row"><span class="team-person"><strong>#${task.id} · ${escapeHtml(task.title)}</strong><small>Đã xoá ${escapeHtml(task.deleted_at ? formatDateTime(task.deleted_at) : "")}</small></span><button class="btn btn-small btn-primary" type="button" data-restore-task="${task.id}">Khôi phục</button></div>`).join("")
+      : '<p class="empty-state">Thùng rác đang trống.</p>';
   } catch (error) {
     container.innerHTML = `<p class="status status-error">${escapeHtml(error.message)}</p>`;
   }
@@ -420,21 +760,21 @@ function renderChecklist(summary) {
   document.getElementById("checklist-items").innerHTML = summary.items.length ? summary.items.map((item) => `
     <div class="checklist-item" data-checklist-id="${item.id}">
       <input type="checkbox" ${item.is_done ? "checked" : ""} ${canEdit ? "" : "disabled"}>
-      <span>${escapeHtml(item.content)}</span>
+      <span style="${item.is_done ? "text-decoration:line-through;color:var(--muted);" : ""}">${escapeHtml(item.content)}</span>
       ${canEdit ? `<button type="button" class="column-action" data-checklist-delete="${item.id}" aria-label="Xoá mục">×</button>` : ""}
-    </div>`).join("") : '<p class="muted">Chưa có mục checklist.</p>';
+    </div>`).join("") : '<p class="muted">Chưa có mục checklist nào.</p>';
   document.getElementById("checklist-form").hidden = !canEdit;
 }
 
 function renderComments(comments) {
   document.getElementById("task-comments").innerHTML = comments.length ? comments.map((comment) => `
-    <article class="task-comment"><span class="comment-avatar">${escapeHtml(initials(comment.user_full_name || "Người dùng"))}</span><div><strong>${escapeHtml(comment.user_full_name || "Tài khoản")}</strong><time>${escapeHtml(formatDateTime(comment.created_at))}</time><p>${escapeHtml(comment.content)}</p></div></article>`).join("") : '<p class="muted">Chưa có bình luận.</p>';
+    <article class="task-comment"><span class="comment-avatar">${escapeHtml(initials(comment.user_full_name || "Người dùng"))}</span><div><strong>${escapeHtml(comment.user_full_name || "Tài khoản")}</strong><time>${escapeHtml(formatDateTime(comment.created_at))}</time><p>${escapeHtml(comment.content)}</p></div></article>`).join("") : '<p class="muted">Chưa có bình luận nào.</p>';
   document.getElementById("comment-form").hidden = !canEdit;
 }
 
 function renderAttachments(attachments) {
   document.getElementById("task-attachments").innerHTML = attachments.length ? attachments.map((attachment) => `
-    <div class="attachment-row"><span>▤</span><span class="team-person"><strong>${escapeHtml(attachment.file_name)}</strong><small>${(attachment.file_size / 1024).toFixed(1)} KB · ${escapeHtml(attachment.user_full_name || attachment.user_email || "Tài khoản")}</small></span>
+    <div class="attachment-row"><span>${iconSvg("file")}</span><span class="team-person"><strong>${escapeHtml(attachment.file_name)}</strong><small>${(attachment.file_size / 1024).toFixed(1)} KB · ${escapeHtml(attachment.user_full_name || attachment.user_email || "Tài khoản")}</small></span>
       <button class="btn btn-small" type="button" data-download-attachment="${attachment.id}">Tải xuống</button>
       ${canEdit && (attachment.user_id === currentUser.id || ["owner", "manager"].includes(projectData.user_role)) ? `<button class="btn btn-small btn-danger" type="button" data-delete-attachment="${attachment.id}">Xoá</button>` : ""}
     </div>`).join("") : '<p class="muted">Chưa có tệp đính kèm.</p>';
@@ -471,7 +811,14 @@ document.getElementById("task-attachments").addEventListener("click", async (eve
   if (!currentTask) return;
   try {
     if (remove) {
-      if (!confirm("Xoá tệp đính kèm này?")) return;
+      const ok = await showConfirmModal({
+        eyebrow: "TỆP ĐÍNH KÈM",
+        title: "Xoá tệp đính kèm?",
+        message: "Tệp đính kèm này sẽ bị xoá vĩnh viễn khỏi công việc.",
+        confirmText: "Xoá tệp",
+        danger: true,
+      });
+      if (!ok) return;
       await api.delete(`/projects/${projectId}/tasks/${currentTask.id}/attachments/${remove.dataset.deleteAttachment}`);
       showToast("Đã xoá tệp đính kèm");
       renderAttachments(await api.get(`/projects/${projectId}/tasks/${currentTask.id}/attachments`));
@@ -494,7 +841,13 @@ document.getElementById("task-attachments").addEventListener("click", async (eve
 document.getElementById("checklist-form").querySelector("button").addEventListener("click", async () => {
   const input = document.getElementById("checklist-form").querySelector('[name="content"]');
   const content = input.value.trim();
-  if (!content || !currentTask) return;
+  if (!content) {
+    setFieldError(input, "Vui lòng nhập nội dung mục checklist.");
+    input.focus();
+    return;
+  }
+  clearFieldError(input);
+  if (!currentTask) return;
   try {
     await api.post(`/projects/${projectId}/tasks/${currentTask.id}/checklist`, { content });
     input.value = "";
@@ -519,7 +872,15 @@ document.getElementById("checklist-items").addEventListener("change", async (eve
 
 document.getElementById("checklist-items").addEventListener("click", async (event) => {
   const button = event.target.closest("[data-checklist-delete]");
-  if (!button || !currentTask || !confirm("Xoá mục checklist này?")) return;
+  if (!button || !currentTask) return;
+  const ok = await showConfirmModal({
+    eyebrow: "CHECKLIST",
+    title: "Xoá mục kiểm tra?",
+    message: "Bạn có chắc chắn muốn xoá mục này khỏi danh sách kiểm tra?",
+    confirmText: "Xoá mục",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.delete(`/projects/${projectId}/tasks/${currentTask.id}/checklist/${button.dataset.checklistDelete}`);
     renderChecklist(await api.get(`/projects/${projectId}/tasks/${currentTask.id}/checklist/summary`));
@@ -531,7 +892,13 @@ document.getElementById("checklist-items").addEventListener("click", async (even
 document.getElementById("comment-form").querySelector("button").addEventListener("click", async () => {
   const input = document.getElementById("comment-form").querySelector('[name="content"]');
   const content = input.value.trim();
-  if (!content || !currentTask) return;
+  if (!content) {
+    setFieldError(input, "Vui lòng nhập nội dung bình luận.");
+    input.focus();
+    return;
+  }
+  clearFieldError(input);
+  if (!currentTask) return;
   try {
     await api.post(`/projects/${projectId}/tasks/${currentTask.id}/comments`, { content });
     input.value = "";
@@ -603,7 +970,7 @@ document.getElementById("invite-form").addEventListener("submit", async (event) 
     });
     const inviteUrl = new URL(`../pages/invitation.html?token=${encodeURIComponent(invitation.raw_token)}`, window.location.href).href;
     const result = document.getElementById("invite-result");
-    result.innerHTML = `<strong>Đã tạo lời mời cho ${escapeHtml(invitation.invitee_email)}.</strong><p>Hết hạn: ${escapeHtml(new Date(invitation.expires_at).toLocaleDateString("vi-VN"))}</p><input readonly value="${escapeHtml(inviteUrl)}"><button class="btn btn-small" type="button" id="copy-invite-link">Sao chép liên kết</button><small>Chia sẻ liên kết này an toàn với người được mời; hệ thống chưa cấu hình gửi email tự động.</small>`;
+    result.innerHTML = `<strong>Đã tạo lời mời cho ${escapeHtml(invitation.invitee_email)}.</strong><p>Hết hạn: ${escapeHtml(new Date(invitation.expires_at).toLocaleDateString("vi-VN"))}</p><input readonly value="${escapeHtml(inviteUrl)}"><button class="btn btn-small btn-primary" type="button" id="copy-invite-link">Sao chép liên kết</button><small>Chia sẻ liên kết này với người được mời hoặc bảo họ kiểm tra mục "Lời mời dự án".</small>`;
     result.hidden = false;
     document.getElementById("copy-invite-link").addEventListener("click", async () => {
       await navigator.clipboard.writeText(inviteUrl);
@@ -612,7 +979,9 @@ document.getElementById("invite-form").addEventListener("submit", async (event) 
     form.reset();
     await openTeamDialog();
   } catch (error) {
-    showToast(error.message, "error");
+    if (!applyApiErrorsToForm(form, error)) {
+      showToast(error.message, "error");
+    }
   }
 });
 
@@ -634,7 +1003,14 @@ document.getElementById("project-members").addEventListener("click", async (even
   if (transferButton) {
     const userId = Number(transferButton.dataset.transferOwner);
     const member = members.find((item) => item.user_id === userId);
-    if (!member || !confirm(`Chuyển quyền Owner cho ${member.user?.full_name || member.user?.email}? Bạn sẽ trở thành Manager.`)) return;
+    if (!member) return;
+    const ok = await showConfirmModal({
+      eyebrow: "CHUYỂN QUYỀN SỞ HỮU",
+      title: "Chuyển quyền Owner dự án?",
+      message: `Bạn sắp chuyển quyền Owner cho ${member.user?.full_name || member.user?.email}. Sau khi chuyển, vai trò của bạn sẽ trở thành Manager.`,
+      confirmText: "Xác nhận chuyển Owner",
+    });
+    if (!ok) return;
     try {
       await api.post(`/projects/${projectId}/members/${userId}/transfer-ownership`);
       showToast("Đã chuyển quyền Owner");
@@ -647,7 +1023,14 @@ document.getElementById("project-members").addEventListener("click", async (even
   }
   const button = event.target.closest("[data-remove-member]");
   if (!button) return;
-  if (!confirm("Xoá thành viên này khỏi dự án?")) return;
+  const ok = await showConfirmModal({
+    eyebrow: "THÀNH VIÊN DỰ ÁN",
+    title: "Xoá thành viên khỏi dự án?",
+    message: "Thành viên này sẽ không còn quyền truy cập bảng công việc của dự án.",
+    confirmText: "Xoá thành viên",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.delete(`/projects/${projectId}/members/${button.dataset.removeMember}`);
     showToast("Đã xoá thành viên khỏi dự án");
@@ -676,17 +1059,27 @@ document.getElementById("project-invitations").addEventListener("click", async (
 });
 
 function setProjectTab(tab) {
-  const activity = tab === "activity";
-  document.querySelector(".board-toolbar").hidden = activity;
-  boardElement.hidden = activity;
-  document.getElementById("activity-panel").hidden = !activity;
+  activeTab = tab;
+  const isActivity = tab === "activity";
+  const isStats = tab === "stats";
+  const isTable = tab === "table";
+  const isBoard = tab === "board";
+
+  document.querySelector(".board-toolbar").hidden = isActivity || isStats;
+  boardElement.hidden = !isBoard;
+  if (tablePanel) tablePanel.hidden = !isTable;
+  const statsPanel = document.getElementById("stats-panel");
+  if (statsPanel) statsPanel.hidden = !isStats;
+  document.getElementById("activity-panel").hidden = !isActivity;
+
   document.querySelectorAll("[data-project-tab]").forEach((link) => {
     const active = link.dataset.projectTab === tab;
     link.classList.toggle("active", active);
     if (active) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   });
-  if (activity) loadActivity();
+  if (isActivity) loadActivity();
+  if (isStats) renderStatsView();
 }
 
 async function loadActivity() {
@@ -698,8 +1091,8 @@ async function loadActivity() {
       <article class="activity-row"><span class="activity-mark">${escapeHtml(initials(log.user_full_name || "U"))}</span>
         <div><strong>${escapeHtml(log.user_full_name || "Tài khoản")}</strong> <span>${escapeHtml(log.action.replaceAll("_", " "))} · ${escapeHtml(log.entity_type)}</span>
           <time>${escapeHtml(formatDateTime(log.created_at))}</time>
-          ${log.new_value ? `<details><summary>Chi tiết</summary><pre>${escapeHtml(log.new_value)}</pre></details>` : ""}
-        </div></article>`).join("") : '<p class="muted">Chưa có hoạt động nào.</p>';
+          ${log.new_value ? `<details><summary>Xem dữ liệu thay đổi</summary><pre>${escapeHtml(log.new_value)}</pre></details>` : ""}
+        </div></article>`).join("") : '<p class="empty-state">Chưa có hoạt động nào được ghi nhận.</p>';
   } catch (error) {
     container.innerHTML = `<p class="status status-error">${escapeHtml(error.message)}</p>`;
   }
@@ -710,8 +1103,6 @@ document.querySelector(".tabs").addEventListener("click", (event) => {
   if (!link) return;
   event.preventDefault();
   if (link.dataset.projectTab === "members") {
-    setProjectTab("board");
-    window.history.replaceState({}, "", `${window.location.pathname}${window.location.search}#board`);
     openTeamDialog();
     return;
   }
@@ -719,31 +1110,47 @@ document.querySelector(".tabs").addEventListener("click", (event) => {
   window.history.replaceState({}, "", `${window.location.pathname}${window.location.search}#${link.dataset.projectTab}`);
 });
 
+tableBody?.addEventListener("click", (event) => {
+  const row = event.target.closest("[data-table-task-id]");
+  if (row) openTask(Number(row.dataset.tableTaskId));
+});
 
 async function handleListAction(action, listId) {
   const list = boardData.lists.find((item) => item.id === listId);
   if (!list) return;
   try {
     if (action === "rename") {
-      const name = prompt("Tên danh sách mới:", list.name)?.trim();
+      const name = await showPromptModal({
+        eyebrow: "CỘT TRẠNG THÁI KANBAN",
+        title: "Đổi tên cột công việc",
+        description: "Nhập tên mới cho cột trạng thái trên bảng Kanban của dự án.",
+        label: "Tên cột trạng thái *",
+        defaultValue: list.name,
+        placeholder: "VD: Cần làm, Đang triển khai, Kiểm thử…",
+        maxlength: 100,
+        submitText: "Lưu tên cột",
+        requiredMessage: "Vui lòng nhập tên cột trạng thái.",
+      });
       if (!name || name === list.name) return;
       await api.put(`/projects/${projectId}/lists/${listId}`, { name });
+      showToast(`Đã đổi tên cột thành "${name}"`);
     } else if (action === "done") {
-      await api.put(`/projects/${projectId}/lists/${listId}`, { is_done_column: !list.is_done_column });
+      const nextDone = !list.is_done_column;
+      await api.put(`/projects/${projectId}/lists/${listId}`, { is_done_column: nextDone });
+      showToast(nextDone ? `Đã đặt "${list.name}" làm cột Hoàn thành` : `Đã bỏ đánh dấu cột Hoàn thành cho "${list.name}"`);
     } else if (action === "delete") {
       const otherLists = boardData.lists.filter((item) => item.id !== listId);
       if (!otherLists.length) return showToast("Dự án phải còn ít nhất một danh sách", "error");
-      const target = list.is_done_column ? null : otherLists[0];
       if (list.is_done_column) return showToast("Không thể xoá cột hoàn thành duy nhất", "error");
-      if (boardData.tasks.some((task) => task.list_id === listId)) {
-        const choices = otherLists.map((item) => `${item.id}: ${item.name}`).join("\n");
-        const targetId = Number(prompt(`Chọn ID danh sách nhận công việc:\n${choices}`, String(target.id)));
-        if (!otherLists.some((item) => item.id === targetId)) return;
-        await api.delete(`/projects/${projectId}/lists/${listId}?target_list_id=${targetId}`);
+      const hasTasks = boardData.tasks.some((task) => task.list_id === listId);
+      const { confirmed, targetListId } = await showDeleteListModal(list, otherLists, hasTasks);
+      if (!confirmed) return;
+      if (hasTasks && targetListId) {
+        await api.delete(`/projects/${projectId}/lists/${listId}?target_list_id=${targetListId}`);
       } else {
-        if (!confirm(`Xoá danh sách "${list.name}"?`)) return;
         await api.delete(`/projects/${projectId}/lists/${listId}`);
       }
+      showToast(`Đã xoá cột "${list.name}"`);
     }
     await loadBoard();
   } catch (error) {
@@ -757,13 +1164,24 @@ boardElement.addEventListener("click", async (event) => {
   const addTask = event.target.closest("[data-create-task]");
   if (addTask) {
     if (!members.length) members = await api.get(`/projects/${projectId}/members`);
+    if (!projectLabels.length) projectLabels = await api.get(`/projects/${projectId}/labels`);
     return openTaskForm(Number(addTask.dataset.createTask));
   }
   if (event.target.closest("#add-list-button")) {
-    const name = prompt("Tên danh sách mới:")?.trim();
+    const name = await showPromptModal({
+      eyebrow: "CỘT TRẠNG THÁI KANBAN",
+      title: "Thêm cột trạng thái mới",
+      description: "Tạo cột mới để phân chia giai đoạn xử lý công việc trên bảng Kanban.",
+      label: "Tên cột trạng thái *",
+      placeholder: "VD: Đang kiểm thử (QA), Chờ nghiệm thu…",
+      maxlength: 100,
+      submitText: "＋ Tạo cột mới",
+      requiredMessage: "Vui lòng nhập tên cột trạng thái mới.",
+    });
     if (!name) return;
     try {
       await api.post(`/projects/${projectId}/lists`, { name });
+      showToast(`Đã thêm cột "${name}"`);
       await loadBoard();
     } catch (error) {
       showToast(error.message, "error");
@@ -783,6 +1201,16 @@ boardElement.addEventListener("keydown", (event) => {
 
 let draggedTask = null;
 let draggedListId = null;
+let activeDropColumn = null;
+
+function clearDropTargetHighlight() {
+  if (activeDropColumn) {
+    activeDropColumn.classList.remove("drop-target");
+    activeDropColumn = null;
+  }
+  boardElement.querySelectorAll(".drop-target").forEach((el) => el.classList.remove("drop-target"));
+}
+
 boardElement.addEventListener("dragstart", (event) => {
   const task = event.target.closest(".task-card");
   const column = event.target.closest(".board-column");
@@ -801,7 +1229,8 @@ boardElement.addEventListener("dragstart", (event) => {
 });
 
 boardElement.addEventListener("dragend", () => {
-  boardElement.querySelectorAll(".dragging, .drop-target").forEach((element) => element.classList.remove("dragging", "drop-target"));
+  boardElement.querySelectorAll(".dragging").forEach((element) => element.classList.remove("dragging"));
+  clearDropTargetHighlight();
   draggedTask = null;
   draggedListId = null;
 });
@@ -810,50 +1239,90 @@ boardElement.addEventListener("dragover", (event) => {
   const column = event.target.closest(".board-column");
   if (column && (draggedTask || draggedListId)) {
     event.preventDefault();
-    column.classList.add("drop-target");
+    event.dataTransfer.dropEffect = "move";
+    if (activeDropColumn !== column) {
+      if (activeDropColumn) activeDropColumn.classList.remove("drop-target");
+      column.classList.add("drop-target");
+      activeDropColumn = column;
+    }
   }
 });
 
 boardElement.addEventListener("dragleave", (event) => {
-  const column = event.target.closest(".board-column");
-  if (column && !column.contains(event.relatedTarget)) column.classList.remove("drop-target");
+  if (!boardElement.contains(event.relatedTarget)) {
+    clearDropTargetHighlight();
+  }
 });
 
 boardElement.addEventListener("drop", async (event) => {
   const column = event.target.closest(".board-column");
+  clearDropTargetHighlight();
   if (!column) return;
   event.preventDefault();
-  column.classList.remove("drop-target");
+
   if (draggedTask && canEdit) {
     const task = draggedTask;
+    draggedTask = null;
     const targetListId = Number(column.dataset.listId);
     if (task.list_id === targetListId) return;
-    const sourceListId = task.list_id;
-    task.list_id = targetListId;
+
+    const prevListId = task.list_id;
+    const prevPosition = task.position;
+    const prevCompletedAt = task.completed_at;
+
+    const targetList = boardData.lists.find((l) => l.id === targetListId);
     const siblings = boardData.tasks.filter((item) => item.list_id === targetListId && item.id !== task.id);
+
+    // Cập nhật giao diện tức thì (Optimistic UI) — không gọi renderLoading() để tránh nháy trang
+    task.list_id = targetListId;
     task.position = siblings.length;
+    if (targetList?.is_done_column) {
+      task.completed_at = task.completed_at || new Date().toISOString();
+    } else {
+      task.completed_at = null;
+    }
     renderBoard();
+
     try {
-      await api.patch(`/projects/${projectId}/tasks/${task.id}/move`, { list_id: targetListId, position: task.position });
-      await loadBoard();
+      const updated = await api.patch(`/projects/${projectId}/tasks/${task.id}/move`, {
+        list_id: targetListId,
+        position: task.position,
+      });
+      if (updated) {
+        Object.assign(task, updated);
+        renderInsights();
+        renderTableView(getFilteredTasks());
+        renderStatsView();
+        broadcastLocalBoardEvent("task_moved", updated);
+      }
     } catch (error) {
+      // Hoàn tác nếu lỗi mạng hoặc phân quyền
+      task.list_id = prevListId;
+      task.position = prevPosition;
+      task.completed_at = prevCompletedAt;
+      renderBoard();
       showToast(error.message, "error");
-      await loadBoard();
     }
     return;
   }
+
   if (draggedListId && canManageLists) {
-    const from = boardData.lists.findIndex((list) => list.id === draggedListId);
+    const movingListId = draggedListId;
+    draggedListId = null;
+    const from = boardData.lists.findIndex((list) => list.id === movingListId);
     const to = boardData.lists.findIndex((list) => list.id === Number(column.dataset.listId));
     if (from < 0 || to < 0 || from === to) return;
-    const previous = [...boardData.lists];
+
+    const previous = boardData.lists.map((item) => ({ ...item }));
     const [list] = boardData.lists.splice(from, 1);
     boardData.lists.splice(to, 0, list);
     boardData.lists.forEach((item, index) => { item.position = index; });
     renderBoard();
+
     try {
-      await api.patch(`/projects/${projectId}/lists/reorder`, { list_ids: boardData.lists.map((item) => item.id) });
-      await loadBoard();
+      await api.patch(`/projects/${projectId}/lists/reorder`, {
+        list_ids: boardData.lists.map((item) => item.id),
+      });
     } catch (error) {
       boardData.lists = previous;
       renderBoard();
@@ -864,17 +1333,175 @@ boardElement.addEventListener("drop", async (event) => {
 
 newTaskButton.addEventListener("click", async () => {
   if (!members.length) members = await api.get(`/projects/${projectId}/members`);
+  if (!projectLabels.length) projectLabels = await api.get(`/projects/${projectId}/labels`);
   openTaskForm(boardData.lists[0]?.id);
 });
 retryButton.addEventListener("click", loadBoard);
 searchInput.addEventListener("input", renderBoard);
 priorityFilter.addEventListener("change", renderBoard);
+assigneeFilter?.addEventListener("change", renderBoard);
 document.querySelector(".header-search input")?.addEventListener("input", (event) => {
   searchInput.value = event.target.value;
   renderBoard();
 });
 
+let projectSocket = null;
+let projectSocketId = null;
+let projectPingTimer = null;
+let projectReconnectTimer = null;
+let silentSyncTimer = null;
+const boardBroadcastChannel = typeof BroadcastChannel !== "undefined"
+  ? new BroadcastChannel("agile-project-board-sync")
+  : null;
+
+function broadcastLocalBoardEvent(event, data) {
+  if (!boardBroadcastChannel || !projectId) return;
+  try {
+    boardBroadcastChannel.postMessage({ projectId, event, data });
+  } catch {}
+}
+
+if (boardBroadcastChannel) {
+  boardBroadcastChannel.addEventListener("message", (msg) => {
+    const payload = msg.data;
+    if (!payload || Number(payload.projectId) !== Number(projectId)) return;
+    handleProjectRealtimeMessage({ event: payload.event, data: payload.data });
+  });
+}
+
+async function syncBoardSilently() {
+  if (!projectId || draggedTask || draggedListId) return;
+  try {
+    const board = await api.get(`/projects/${projectId}/board`);
+    if (draggedTask || draggedListId) return;
+    boardData = board;
+    renderBoard();
+  } catch {}
+}
+
+function scheduleSilentBoardSync(delayMs = 180) {
+  clearTimeout(silentSyncTimer);
+  silentSyncTimer = setTimeout(syncBoardSilently, delayMs);
+}
+
+function handleProjectRealtimeMessage(payload) {
+  if (!payload || !boardData) return;
+  const { event, data } = payload;
+
+  if ((event === "task_moved" || event === "task_updated" || event === "task_created") && data && data.id) {
+    if (!draggedTask) {
+      const idx = boardData.tasks.findIndex((t) => t.id === data.id);
+      if (idx >= 0) {
+        const oldListId = boardData.tasks[idx].list_id;
+        Object.assign(boardData.tasks[idx], data);
+        // Sắp xếp lại vị trí các thẻ cùng cột để phản ánh vị trí mới ngay lập tức
+        const siblings = boardData.tasks
+          .filter((t) => t.list_id === data.list_id && t.id !== data.id)
+          .sort((a, b) => a.position - b.position || a.id - b.id);
+        const targetPos = Math.max(0, Math.min(Number(data.position) || 0, siblings.length));
+        siblings.splice(targetPos, 0, boardData.tasks[idx]);
+        siblings.forEach((t, i) => { t.position = i; });
+        if (oldListId !== data.list_id) {
+          boardData.tasks
+            .filter((t) => t.list_id === oldListId)
+            .sort((a, b) => a.position - b.position || a.id - b.id)
+            .forEach((t, i) => { t.position = i; });
+        }
+      } else {
+        boardData.tasks.push(data);
+      }
+      renderBoard();
+    }
+    scheduleSilentBoardSync(220);
+    return;
+  }
+
+  if (event === "task_deleted" && data && data.task_id) {
+    boardData.tasks = boardData.tasks.filter((t) => t.id !== Number(data.task_id));
+    renderBoard();
+    scheduleSilentBoardSync(200);
+    return;
+  }
+
+  if (
+    event === "task_restored"
+    || event === "task_reordered"
+    || event === "list_created"
+    || event === "list_updated"
+    || event === "list_deleted"
+    || event === "list_reordered"
+  ) {
+    scheduleSilentBoardSync(80);
+    return;
+  }
+
+  if (
+    (event === "comment_added" || event === "comment_updated" || event === "comment_deleted" || event === "checklist_updated")
+    && taskDialog.open
+    && currentTask
+    && Number(data?.task_id) === Number(currentTask.id)
+  ) {
+    loadTaskExtras(currentTask.id);
+  }
+}
+
+function connectProjectWebSocket(targetProjectId) {
+  const token = localStorage.getItem("access_token") || localStorage.getItem("token");
+  if (!token || !targetProjectId) return;
+  if (
+    projectSocket
+    && projectSocketId === targetProjectId
+    && (projectSocket.readyState === WebSocket.OPEN || projectSocket.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
+  if (projectSocket) {
+    try { projectSocket.close(); } catch {}
+    projectSocket = null;
+  }
+
+  projectSocketId = targetProjectId;
+  const wsBase = CONFIG.API_BASE_URL.replace(/^http/i, "ws");
+  const wsUrl = `${wsBase}/ws/projects/${targetProjectId}?token=${encodeURIComponent(token)}`;
+
+  try {
+    projectSocket = new WebSocket(wsUrl);
+  } catch {
+    return;
+  }
+
+  projectSocket.addEventListener("open", () => {
+    clearInterval(projectPingTimer);
+    projectPingTimer = setInterval(() => {
+      if (projectSocket && projectSocket.readyState === WebSocket.OPEN) {
+        projectSocket.send("ping");
+      }
+    }, 20000);
+  });
+
+  projectSocket.addEventListener("message", (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      handleProjectRealtimeMessage(payload);
+    } catch {}
+  });
+
+  projectSocket.addEventListener("close", (event) => {
+    clearInterval(projectPingTimer);
+    projectSocket = null;
+    const stillLoggedIn = Boolean(localStorage.getItem("access_token") || localStorage.getItem("token"));
+    if (stillLoggedIn && event.code !== 1008 && projectId === targetProjectId) {
+      clearTimeout(projectReconnectTimer);
+      projectReconnectTimer = setTimeout(() => connectProjectWebSocket(targetProjectId), 3000);
+    }
+  });
+}
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && projectId && !taskDialog.open) loadBoard();
+  if (!document.hidden && projectId && !taskDialog.open) {
+    loadBoard();
+    connectProjectWebSocket(projectId);
+  }
 });
 loadBoard();

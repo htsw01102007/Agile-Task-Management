@@ -1,3 +1,4 @@
+from __future__ import annotations
 from urllib.parse import quote_plus
 from fastapi import APIRouter, Depends, Request, HTTPException
 from fastapi.responses import RedirectResponse
@@ -6,7 +7,7 @@ from authlib.integrations.starlette_client import OAuth
 from authlib.integrations.base_client.errors import OAuthError
 
 from app.db.session import get_db
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, oauth2_scheme
 from app.core.config import settings
 from app.schemas.auth import (
     RegisterRequest,
@@ -14,6 +15,7 @@ from app.schemas.auth import (
     UserOut,
     TokenResponse,
     RefreshRequest,
+    LogoutRequest,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
     ResetPasswordRequest,
@@ -37,6 +39,22 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)):
 def login(body: LoginRequest, db: Session = Depends(get_db)):
     """Đăng nhập bằng Email hoặc Username + Mật khẩu. Trả về access_token + refresh_token."""
     return auth_crud.authenticate_user(db, body)
+
+
+@router.post("/logout", response_model=MessageResponse, summary="Đăng xuất và thu hồi access/refresh token")
+def logout(
+    body: LogoutRequest | None = None,
+    token: str = Depends(oauth2_scheme),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Thu hồi access_token và refresh_token của phiên hiện tại ngay lập tức."""
+    return auth_crud.logout_user(
+        db,
+        token,
+        refresh_token_str=body.refresh_token if body else None,
+        user_id=current_user.id,
+    )
 
 
 # ── 2. Làm mới Token ──────────────────────────────────────
@@ -106,15 +124,19 @@ def _is_invalid_client_config(client_id: str, client_secret: str) -> bool:
 
 
 @router.get("/google/login", summary="Bắt đầu đăng nhập bằng Google OAuth2")
-async def google_login(request: Request):
-    if _is_invalid_client_config(settings.GOOGLE_CLIENT_ID, settings.GOOGLE_CLIENT_SECRET):
-        error_msg = "Google OAuth2 chưa được cấu hình Client ID và Secret hợp lệ trong file .env."
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/login?error={quote_plus(error_msg)}")
+async def google_login(request: Request, frontend_url: str | None = None):
+    frontend_base = (frontend_url or settings.FRONTEND_URL).rstrip("/")
+    request.session["frontend_url"] = frontend_base
 
-    redirect_uri = settings.GOOGLE_REDIRECT_URI
+    if _is_invalid_client_config(settings.GOOGLE_CLIENT_ID, settings.GOOGLE_CLIENT_SECRET):
+        error_msg = "Google OAuth2 chưa được cấu hình GOOGLE_CLIENT_ID và GOOGLE_CLIENT_SECRET hợp lệ trong file backend/.env."
+        return RedirectResponse(
+            url=f"{frontend_base}/pages/login.html?error={quote_plus(error_msg)}"
+        )
+
     return await oauth.google.authorize_redirect(
         request,
-        redirect_uri,
+        settings.GOOGLE_REDIRECT_URI,
         access_type="offline",
         prompt="consent"
     )
@@ -122,6 +144,7 @@ async def google_login(request: Request):
 
 @router.get("/google/callback", summary="Callback xử lý phản hồi từ Google OAuth2")
 async def google_callback(request: Request, db: Session = Depends(get_db)):
+    frontend_base = (request.session.pop("frontend_url", None) or settings.FRONTEND_URL).rstrip("/")
     try:
         token = await oauth.google.authorize_access_token(request)
         if not token:
@@ -155,15 +178,24 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
         )
 
         return RedirectResponse(
-            url=f"{settings.FRONTEND_URL}/oauth/callback#access_token={token_response.access_token}&refresh_token={token_response.refresh_token}"
+            url=(
+                f"{frontend_base}/pages/oauth-callback.html"
+                f"#access_token={token_response.access_token}&refresh_token={token_response.refresh_token}"
+            )
         )
 
     except HTTPException as e:
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/oauth/callback?error={quote_plus(str(e.detail))}")
+        return RedirectResponse(
+            url=f"{frontend_base}/pages/oauth-callback.html?error={quote_plus(str(e.detail))}"
+        )
     except OAuthError as e:
         error_msg = f"Lỗi xác thực Google: {e.description if hasattr(e, 'description') and e.description else str(e)}"
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/oauth/callback?error={quote_plus(error_msg)}")
+        return RedirectResponse(
+            url=f"{frontend_base}/pages/oauth-callback.html?error={quote_plus(error_msg)}"
+        )
     except Exception as e:
         error_msg = f"Đăng nhập Google thất bại: {str(e)}"
-        return RedirectResponse(url=f"{settings.FRONTEND_URL}/oauth/callback?error={quote_plus(error_msg)}")
+        return RedirectResponse(
+            url=f"{frontend_base}/pages/oauth-callback.html?error={quote_plus(error_msg)}"
+        )
 

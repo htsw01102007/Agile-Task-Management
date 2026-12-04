@@ -1,30 +1,143 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="vi">
+
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Việc của tôi | Agile Workspace</title>
-  <link rel="icon" href="../assets/images/logo.svg"><link rel="stylesheet" href="../css/style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="icon" href="../assets/images/logo.svg">
+  <link rel="stylesheet" href="../css/style.css">
 </head>
+
 <body data-root="../">
-  <div id="app"><header id="app-header" class="hdr"></header><aside id="app-sidebar" class="side"></aside>
-    <main class="page-content">
-      <div class="crumb"><a href="../index.html">Không gian làm việc</a><span>›</span><span>Việc của tôi</span></div>
-      <div class="page-heading"><div><p class="eyebrow">CÔNG VIỆC</p><h1>Việc của tôi</h1><p class="muted">Các công việc được giao cho bạn trong mọi dự án.</p></div><button id="check-backend" class="btn" type="button">Kiểm tra backend</button></div>
+  <div id="app">
+    <header id="app-header" class="hdr"></header>
+    <aside id="app-sidebar" class="side"></aside>
+
+    <main class="page-content" id="main-content">
+      <nav class="crumb" aria-label="Breadcrumb">
+        <a href="../index.html">Không gian làm việc</a>
+        <span>›</span>
+        <span>Việc của tôi</span>
+      </nav>
+
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">ĐIỀU PHỐI CÔNG VIỆC CÁ NHÂN</p>
+          <h1>Việc của tôi</h1>
+          <p class="muted">Tổng hợp tất cả các đầu việc được phân công cho bạn xuyên suốt mọi dự án trong không gian làm việc.</p>
+        </div>
+        <button id="check-backend" class="btn" type="button"><span data-icon="activity"></span><span>Kiểm tra trạng thái API</span></button>
+      </div>
+
+      <!-- 4 Thẻ thống kê công việc cá nhân -->
+      <section class="overview-grid-4" aria-label="Thống kê việc của tôi">
+        <article class="metric-card">
+          <span class="metric-icon violet" data-icon="layers"></span>
+          <div>
+            <p class="metric-label">Tổng việc hiển thị</p>
+            <strong id="my-stat-total">—</strong>
+          </div>
+          <span class="metric-note">trên trang hiện tại</span>
+        </article>
+
+        <article class="metric-card">
+          <span class="metric-icon amber" data-icon="clock"></span>
+          <div>
+            <p class="metric-label">Đang thực hiện</p>
+            <strong id="my-stat-pending">—</strong>
+          </div>
+          <span class="metric-note">chưa hoàn thành</span>
+        </article>
+
+        <article class="metric-card">
+          <span class="metric-icon emerald" data-icon="tasks"></span>
+          <div>
+            <p class="metric-label">Đã hoàn thành</p>
+            <strong id="my-stat-done">—</strong>
+          </div>
+          <span class="metric-note">đã đóng / cột Done</span>
+        </article>
+
+        <article class="metric-card">
+          <span class="metric-icon rose" data-icon="alert"></span>
+          <div>
+            <p class="metric-label">Đang quá hạn</p>
+            <strong id="my-stat-overdue">—</strong>
+          </div>
+          <span class="metric-note">cần ưu tiên xử lý</span>
+        </article>
+      </section>
+
       <section class="content-panel">
+        <div class="panel-heading">
+          <div>
+            <h2>Danh sách công việc được giao</h2>
+            <p class="muted">Nhấn vào bất kỳ dòng công việc nào để mở trực tiếp cửa sổ chi tiết trong bảng Kanban dự án.</p>
+          </div>
+          <div class="pill-tabs" id="quick-task-tabs">
+            <button class="pill-tab active" type="button" data-quick-filter="all">Tất cả</button>
+            <button class="pill-tab" type="button" data-quick-filter="pending">Đang làm</button>
+            <button class="pill-tab" type="button" data-quick-filter="overdue">Quá hạn</button>
+            <button class="pill-tab" type="button" data-quick-filter="done">Đã xong</button>
+          </div>
+        </div>
+
         <form id="task-filters" class="table-filters">
-          <input name="search" type="search" placeholder="Tìm công việc" aria-label="Tìm công việc">
-          <select name="priority" aria-label="Lọc độ ưu tiên"><option value="">Mọi ưu tiên</option><option value="urgent">Khẩn</option><option value="high">Cao</option><option value="medium">Trung bình</option><option value="low">Thấp</option></select>
-          <select name="is_completed" aria-label="Lọc trạng thái"><option value="">Mọi trạng thái</option><option value="false">Chưa hoàn thành</option><option value="true">Hoàn thành</option></select>
-          <select name="is_overdue" aria-label="Lọc hạn chót"><option value="">Mọi hạn chót</option><option value="true">Quá hạn</option><option value="false">Chưa quá hạn</option></select>
-          <button class="btn" type="submit">Lọc</button>
+          <input name="search" type="search" placeholder="Tìm theo tiêu đề công việc…" aria-label="Tìm công việc">
+
+          <select id="my-project-filter" aria-label="Lọc theo dự án">
+            <option value="">Tất cả dự án</option>
+          </select>
+
+          <select name="priority" aria-label="Lọc độ ưu tiên">
+            <option value="">Mọi độ ưu tiên</option>
+            <option value="urgent">Khẩn cấp</option>
+            <option value="high">Cao</option>
+            <option value="medium">Trung bình</option>
+            <option value="low">Thấp</option>
+          </select>
+
+          <select name="is_completed" aria-label="Lọc trạng thái">
+            <option value="">Mọi trạng thái</option>
+            <option value="false">Đang thực hiện</option>
+            <option value="true">Đã hoàn thành</option>
+          </select>
+
+          <select name="is_overdue" aria-label="Lọc hạn chót">
+            <option value="">Mọi hạn chót</option>
+            <option value="true">Đang quá hạn</option>
+            <option value="false">Trong hạn</option>
+          </select>
+
+          <button class="btn btn-primary" type="submit">Áp dụng bộ lọc</button>
         </form>
+
         <p id="backend-health-result" class="muted" role="status" hidden></p>
-        <div id="my-task-list" class="my-task-list" aria-live="polite"><p class="muted">Đang tải công việc…</p></div>
-        <div class="pagination"><button id="task-prev" class="btn" type="button">Trước</button><span id="task-page">Trang 1</span><button id="task-next" class="btn" type="button">Sau</button></div>
+
+        <div id="my-task-list" class="my-task-list" aria-live="polite">
+          <p class="muted">Đang tải danh sách công việc…</p>
+        </div>
+
+        <div class="pagination">
+          <button id="task-prev" class="btn btn-small" type="button">← Trang trước</button>
+          <span id="task-page">Trang 1</span>
+          <button id="task-next" class="btn btn-small" type="button">Trang sau →</button>
+        </div>
       </section>
     </main>
   </div>
-  <div id="toasts" role="status" aria-live="polite"></div>
-  <script src="https://cdn.jsdelivr.net/npm/axios@1.7.9/dist/axios.min.js"></script><script src="../js/config.js"></script><script src="../js/api.js"></script><script src="../js/utils.js"></script><script src="../js/layout.js"></script><script src="../js/pages/my-tasks.js"></script>
+
+  <div id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/axios@1.7.9/dist/axios.min.js"></script>
+  <script src="../js/config.js"></script>
+  <script src="../js/api.js"></script>
+  <script src="../js/utils.js"></script>
+  <script src="../js/layout.js"></script>
+  <script src="../js/pages/my-tasks.js"></script>
 </body>
+
 </html>

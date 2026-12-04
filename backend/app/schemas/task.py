@@ -101,7 +101,7 @@ class AttachmentResponse(BaseModel):
 
     id: int
     task_id: int
-    user_id: Optional[int] = None
+    user_id: int
     file_name: str
     file_path: str
     file_size: int
